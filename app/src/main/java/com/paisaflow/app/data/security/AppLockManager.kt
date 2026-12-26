@@ -37,6 +37,11 @@ class AppLockManager(context: Context) {
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
 
     private var backgroundedAtMillis: Long = 0L
+    private var suppressNextLock: Boolean = false
+
+    fun suppressNextAutoLock() {
+        suppressNextLock = true
+    }
 
     private fun shouldStartLocked(): Boolean {
         val s = _settings.value
@@ -143,12 +148,21 @@ class AppLockManager(context: Context) {
     }
 
     fun onAppBackgrounded() {
+        if (suppressNextLock) {
+            backgroundedAtMillis = 0L
+            return
+        }
         if (_settings.value.appLockEnabled && _settings.value.hasPin) {
             backgroundedAtMillis = System.currentTimeMillis()
         }
     }
 
     fun onAppForegrounded() {
+        if (suppressNextLock) {
+            suppressNextLock = false
+            backgroundedAtMillis = 0L
+            return
+        }
         val s = _settings.value
         val shouldLock = PinSecurity.shouldAutoLock(
             appLockEnabled = s.appLockEnabled,

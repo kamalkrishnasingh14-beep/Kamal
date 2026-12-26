@@ -1,6 +1,9 @@
 package com.paisaflow.app
 
+import android.app.Activity
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
@@ -26,6 +29,7 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
@@ -78,12 +82,17 @@ class MainActivity : FragmentActivity() {
         viewModelRef = ViewModelProvider(this)[PaisaFlowViewModel::class.java]
         handleIncomingShareIntent(intent)
 
-        val lockManager = (application as PaisaFlowApp).appLockManager
+        val app = application as PaisaFlowApp
+        val lastCrash = app.consumeLastCrashSummary()
+        if (lastCrash != null) {
+            viewModelRef.showStatusMessage("Previous error: $lastCrash")
+        }
+
         setContent {
             PaisaFlowTheme {
                 PaisaFlowRoot(
                     activity = this,
-                    lockManager = lockManager,
+                    lockManager = app.appLockManager,
                     vm = viewModelRef
                 )
             }
@@ -125,7 +134,9 @@ private fun PaisaFlowRoot(
     var showSecuritySheet by remember { mutableStateOf(false) }
     var pinFlowMode by remember { mutableStateOf<PinOverlayMode?>(null) }
 
-    val biometricAvailable = remember { BiometricHelper.isBiometricAvailable(context) }
+    val biometricAvailable = remember {
+        runCatching { BiometricHelper.isBiometricAvailable(context) }.getOrDefault(false)
+    }
 
     LaunchedEffect(security.screenshotProtectionEnabled) {
         if (security.screenshotProtectionEnabled) {
@@ -154,10 +165,13 @@ private fun PaisaFlowRoot(
 
     val launchBiometricUnlock = remember(activity) {
         {
-            BiometricHelper.showPrompt(
-                activity = activity,
-                onSuccess = { lockManager.unlock() }
-            )
+            runCatching {
+                BiometricHelper.showPrompt(
+                    activity = activity,
+                    onSuccess = { lockManager.unlock() }
+                )
+            }
+            Unit
         }
     }
 
@@ -177,34 +191,92 @@ private fun PaisaFlowRoot(
         }
     }
 
-    // Zero-permission system file picker for CSV bank/UPI statement imports
-    val csvPickerLauncher = rememberLauncherForActivityResult(
+    // Primary SAF document picker (reads off main thread inside ViewModel with size cap)
+    val openDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()?.let { content ->
-                vm.importCsvContent(content)
+            vm.importCsvFromUri(context.contentResolver, uri)
+        }
+    }
+
+    // Fallback ACTION_GET_CONTENT picker for devices/ROMs where OpenDocument is unavailable
+    val getContentFallbackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val uri = result.data?.data
+            if (uri != null) {
+                vm.importCsvFromUri(context.contentResolver, uri)
             }
         }
     }
 
-    val triggerPrimaryImport = {
-        if (!state.isSmsInboxEnabled) {
-            csvPickerLauncher.launch(arrayOf("text/*", "text/csv", "text/comma-separated-values", "application/csv"))
-        } else if (state.hasSmsPermission) {
-            vm.syncSmsInbox()
-        } else {
+    val launchCsvPicker: () -> Unit = {
+        lockManager.suppressNextAutoLock()
+        val primaryLaunched = runCatching {
+            openDocLauncher.launch(arrayOf("*/*"))
+        }.isSuccess
+
+        if (!primaryLaunched) {
+            val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+            }
+            val fallbackLaunched = runCatching {
+                getContentFallbackLauncher.launch(fallbackIntent)
+            }.isSuccess
+
+            if (!fallbackLaunched) {
+                vm.showStatusMessage("No file picker found on this device. Use Share or Paste SMS instead.")
+            }
+        }
+    }
+
+    val launchSmsPermissionSafely: () -> Unit = {
+        lockManager.suppressNextAutoLock()
+        runCatching {
             smsPermissionLauncher.launch(
                 arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
             )
+        }.onFailure { err ->
+            vm.showStatusMessage("Could not request SMS permission: ${err.message ?: err::class.java.simpleName}")
+        }
+    }
+
+    // Refresh button: Play-Safe refreshes local DB + checks clipboard for copied UPI/bank SMS (zero permissions, zero crash)
+    val triggerRefresh: () -> Unit = {
+        if (!state.isSmsInboxEnabled) {
+            vm.refreshLocalData()
+            val clipboardText = runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                } else {
+                    null
+                }
+            }.getOrNull()
+
+            if (!clipboardText.isNullOrBlank() && vm.previewSms("", clipboardText) != null) {
+                vm.handleSharedText(clipboardText)
+                vm.showStatusMessage("Found a bank/UPI message in clipboard — review & tap Save.")
+            } else {
+                vm.showStatusMessage("Refreshed. Copy a bank SMS or tap Import CSV to add transactions.")
+            }
+        } else if (state.hasSmsPermission) {
+            vm.syncSmsInbox()
+        } else {
+            launchSmsPermissionSafely()
         }
     }
 
     LaunchedEffect(state.statusMessage) {
         val msg = state.statusMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
+        snackbarHostState.showSnackbar(
+            message = msg,
+            duration = SnackbarDuration.Long
+        )
         vm.clearStatusMessage()
     }
 
@@ -243,7 +315,8 @@ private fun PaisaFlowRoot(
                         hideBalances = security.hideBalances,
                         onToggleHideBalances = { lockManager.setHideBalances(!security.hideBalances) },
                         onOpenProtection = { showSecuritySheet = true },
-                        onSyncSms = triggerPrimaryImport,
+                        onSyncSms = triggerRefresh,
+                        onImportCsv = launchCsvPicker,
                         onOpenMessages = { vm.selectTab(PaisaFlowViewModel.TAB_MESSAGES) },
                         onAddManual = { showAddSheet = true },
                         onPrevMonth = { vm.shiftMonth(-1) },
@@ -273,17 +346,9 @@ private fun PaisaFlowRoot(
                         state = state,
                         sharedText = sharedText,
                         onConsumeSharedText = vm::consumeSharedText,
-                        onRequestPermission = {
-                            smsPermissionLauncher.launch(
-                                arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
-                            )
-                        },
+                        onRequestPermission = launchSmsPermissionSafely,
                         onScanInbox = vm::syncSmsInbox,
-                        onImportCsv = {
-                            csvPickerLauncher.launch(
-                                arrayOf("text/*", "text/csv", "text/comma-separated-values", "application/csv")
-                            )
-                        },
+                        onImportCsv = launchCsvPicker,
                         onToggleAutoCapture = vm::setAutoCapture,
                         onPreviewSms = vm::previewSms,
                         onSaveParsedSms = vm::saveParsedSms,

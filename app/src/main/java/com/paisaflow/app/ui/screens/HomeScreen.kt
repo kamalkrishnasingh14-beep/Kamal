@@ -79,6 +79,7 @@ fun HomeScreen(
     onToggleHideBalances: () -> Unit,
     onOpenProtection: () -> Unit,
     onSyncSms: () -> Unit,
+    onImportCsv: () -> Unit,
     onOpenMessages: () -> Unit,
     onAddManual: () -> Unit,
     onPrevMonth: () -> Unit,
@@ -166,7 +167,7 @@ fun HomeScreen(
                     )
                     Paisa3DIconButton(
                         icon = Icons.Rounded.Sync,
-                        contentDescription = if (state.isSmsInboxEnabled) "Sync SMS" else "Import statement",
+                        contentDescription = if (state.isSmsInboxEnabled) "Sync SMS" else "Refresh transactions",
                         onClick = onSyncSms,
                         size = 40.dp,
                         depth = 3.dp,
@@ -302,7 +303,7 @@ fun HomeScreen(
                         state.isSmsInboxEnabled -> "Sync SMS"
                         else -> "Import CSV"
                     },
-                    onClick = onSyncSms,
+                    onClick = if (state.isSmsInboxEnabled) onSyncSms else onImportCsv,
                     icon = Icons.Rounded.Sms,
                     palette = Button3DPalette.Emerald,
                     loading = state.isScanningSms,

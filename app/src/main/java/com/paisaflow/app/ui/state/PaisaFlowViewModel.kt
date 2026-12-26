@@ -1,6 +1,8 @@
 package com.paisaflow.app.ui.state
 
 import android.app.Application
+import android.content.ContentResolver
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.paisaflow.app.PaisaFlowApp
@@ -12,12 +14,15 @@ import com.paisaflow.app.data.model.MonthlyFlowSummary
 import com.paisaflow.app.data.model.SmsScanSummary
 import com.paisaflow.app.data.model.TransactionSource
 import com.paisaflow.app.data.model.TransactionType
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.util.Calendar
 
 data class PaisaFlowUiState(
@@ -178,6 +183,82 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
         _pendingSharedText.value = null
     }
 
+    fun showStatusMessage(message: String) {
+        _statusMessage.value = message
+    }
+
+    fun refreshLocalData() {
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { repo.refreshFromDb() }
+            }.onFailure { err ->
+                _statusMessage.value = "Refresh failed: ${err.message ?: err::class.java.simpleName}"
+            }
+        }
+    }
+
+    fun importCsvFromUri(contentResolver: ContentResolver, uri: Uri) {
+        if (_isScanning.value) return
+        viewModelScope.launch {
+            _isScanning.value = true
+            try {
+                val readResult = withContext(Dispatchers.IO) {
+                    val maxBytes = 5 * 1024 * 1024 // 5 MB safety cap
+                    val input = contentResolver.openInputStream(uri)
+                        ?: return@withContext Result.failure<String>(
+                            IllegalStateException("Could not open selected file.")
+                        )
+                    input.use { stream ->
+                        val buffer = ByteArray(8192)
+                        val out = ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                return@withContext Result.failure<String>(
+                                    IllegalArgumentException("File is larger than 5 MB. Please export a smaller CSV statement.")
+                                )
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        val bytes = out.toByteArray()
+                        // Reject obvious binary files (PDF, images, XLSX zip, etc.)
+                        val sampleLen = minOf(bytes.size, 512)
+                        val nulCount = (0 until sampleLen).count { bytes[it] == 0.toByte() }
+                        if (nulCount > 4) {
+                            return@withContext Result.failure<String>(
+                                IllegalArgumentException("Please select a plain text CSV statement (not PDF or Excel).")
+                            )
+                        }
+                        val text = bytes.toString(Charsets.UTF_8)
+                        Result.success(text)
+                    }
+                }
+
+                val csvContent = readResult.getOrElse { err ->
+                    _statusMessage.value = err.message ?: "Could not read selected file."
+                    return@launch
+                }
+
+                val summary = repo.importCsvStatement(csvContent)
+                _statusMessage.value = when {
+                    summary.newlyAdded > 0 ->
+                        "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
+                    summary.transactionsParsed > 0 ->
+                        "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
+                    else ->
+                        "No bank/UPI transaction rows found. Check that the file is a CSV statement."
+                }
+            } catch (t: Throwable) {
+                _statusMessage.value = "Could not import CSV: ${t.message ?: t::class.java.simpleName}"
+            } finally {
+                _isScanning.value = false
+            }
+        }
+    }
+
     fun importCsvContent(csvContent: String) {
         if (_isScanning.value) return
         viewModelScope.launch {
@@ -192,8 +273,8 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
                     else ->
                         "No bank/UPI transaction rows found in this CSV file."
                 }
-            } catch (e: Exception) {
-                _statusMessage.value = "Could not read CSV statement: ${e.message ?: "Unknown error"}"
+            } catch (t: Throwable) {
+                _statusMessage.value = "Could not read CSV statement: ${t.message ?: "Unknown error"}"
             } finally {
                 _isScanning.value = false
             }
