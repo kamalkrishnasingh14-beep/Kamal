@@ -29,9 +29,12 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CurrencyRupee
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -71,6 +74,10 @@ import com.paisaflow.app.ui.util.Formatters
 @Composable
 fun HomeScreen(
     state: PaisaFlowUiState,
+    isAppLockEnabled: Boolean,
+    hideBalances: Boolean,
+    onToggleHideBalances: () -> Unit,
+    onOpenProtection: () -> Unit,
     onSyncSms: () -> Unit,
     onOpenMessages: () -> Unit,
     onAddManual: () -> Unit,
@@ -130,17 +137,41 @@ fun HomeScreen(
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = if (state.hasSmsPermission) "SMS auto-sync active" else "Tap Sync to read SMS flow",
+                        text = when {
+                            isAppLockEnabled -> "Protected · PIN lock active"
+                            state.hasSmsPermission -> "SMS auto-sync active"
+                            else -> "Tap Sync to read SMS flow"
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (state.hasSmsPermission) EmeraldPrimary else TextSecondary
+                        color = if (isAppLockEnabled || state.hasSmsPermission) EmeraldPrimary else TextSecondary
                     )
                 }
-                Paisa3DIconButton(
-                    icon = Icons.Rounded.Sync,
-                    contentDescription = "Sync SMS",
-                    onClick = onSyncSms,
-                    palette = Button3DPalette.Emerald
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Paisa3DIconButton(
+                        icon = if (hideBalances) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (hideBalances) "Show balances" else "Hide balances",
+                        onClick = onToggleHideBalances,
+                        size = 40.dp,
+                        depth = 3.dp,
+                        palette = Button3DPalette.Slate
+                    )
+                    Paisa3DIconButton(
+                        icon = Icons.Rounded.Shield,
+                        contentDescription = "App protection",
+                        onClick = onOpenProtection,
+                        size = 40.dp,
+                        depth = 3.dp,
+                        palette = if (isAppLockEnabled) Button3DPalette.Emerald else Button3DPalette.Amber
+                    )
+                    Paisa3DIconButton(
+                        icon = Icons.Rounded.Sync,
+                        contentDescription = "Sync SMS",
+                        onClick = onSyncSms,
+                        size = 40.dp,
+                        depth = 3.dp,
+                        palette = Button3DPalette.Emerald
+                    )
+                }
             }
         }
 
@@ -203,7 +234,7 @@ fun HomeScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = Formatters.formatInr(summary.netFlow),
+                        text = if (hideBalances) "₹•••••" else Formatters.formatInr(summary.netFlow),
                         style = MaterialTheme.typography.displaySmall,
                         color = if (summary.netFlow >= 0) TextPrimary else CoralExpense
                     )
@@ -239,7 +270,7 @@ fun HomeScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         FlowStatPill(
                             label = "Money In",
-                            value = Formatters.formatInr(summary.totalIncome),
+                            value = if (hideBalances) "₹••••" else Formatters.formatInr(summary.totalIncome),
                             accent = EmeraldPrimary,
                             bg = EmeraldSoft,
                             isIncome = true,
@@ -247,7 +278,7 @@ fun HomeScreen(
                         )
                         FlowStatPill(
                             label = "Money Out",
-                            value = Formatters.formatInr(summary.totalExpense),
+                            value = if (hideBalances) "₹••••" else Formatters.formatInr(summary.totalExpense),
                             accent = CoralExpense,
                             bg = CoralSoft,
                             isIncome = false,
@@ -400,7 +431,7 @@ fun HomeScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = Formatters.formatInr(item.totalAmount),
+                                            text = if (hideBalances) "₹••••" else Formatters.formatInr(item.totalAmount),
                                             style = MaterialTheme.typography.labelLarge,
                                             color = TextPrimary
                                         )

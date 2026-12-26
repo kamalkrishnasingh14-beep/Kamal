@@ -19,6 +19,11 @@ PaisaFlow is an Android personal finance tracker built with **Kotlin** and **Jet
   - **History**: Search, 3D type (`All` / `Expense` / `Income`) and category filters, and date-grouped transaction list.
   - **Categories**: Animated Compose Canvas donut chart, expense/income toggle, category share breakdown, and payment mode totals.
   - **Messages**: SMS permission card, one-tap inbox scanner with metrics (`Read` / `Added` / `Dupes` / `Ignored`), live auto-capture toggle, **Paste & Categorize SMS** tester with 1-tap sample bank messages, and learned merchant rules manager.
+- **App Protection & Privacy**:
+  - **4-Digit PIN Lock**: Salted `PBKDF2WithHmacSHA256` hashing (12,000 iterations, constant-time comparison), tactile 3D animated numpad, shake error feedback, and 30-second lockout after 5 wrong attempts.
+  - **Biometric Unlock**: Fingerprint / Face Unlock via AndroidX `BiometricPrompt`.
+  - **Auto-Lock Timer**: Configurable lock when minimized (`Now`, `30s`, `1m`, `5m`).
+  - **Screen & Balance Privacy**: `FLAG_SECURE` blocks screenshots, screen recording, and Recents previews; one-tap 3D eye button masks Home amounts as `₹•••••`.
 
 ## Privacy
 
