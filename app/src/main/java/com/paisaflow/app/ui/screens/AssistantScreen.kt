@@ -9,9 +9,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,6 +24,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
@@ -43,7 +48,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.paisaflow.app.data.ai.PaisaFlowAssistant
 import com.paisaflow.app.data.model.AssistantChatMessage
@@ -80,11 +88,21 @@ fun AssistantScreen(
 ) {
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    val submitInput: () -> Unit = {
+        val toSend = input.trim()
+        input = ""
+        keyboardController?.hide()
+        onSendMessage(toSend)
+    }
 
     LaunchedEffect(voiceInputText) {
         if (!voiceInputText.isNullOrBlank()) {
+            val spoken = voiceInputText
             onConsumeVoiceText()
-            onSendMessage(voiceInputText)
+            onSendMessage(spoken)
         }
     }
 
@@ -97,7 +115,8 @@ fun AssistantScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(bottom = 86.dp)
+            .imePadding()
+            .padding(bottom = if (isImeVisible) 4.dp else 86.dp)
     ) {
         // Header
         Row(
@@ -276,6 +295,8 @@ fun AssistantScreen(
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 colors = paisaTextFieldColors(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { submitInput() }),
                 modifier = Modifier.weight(1f)
             )
             Paisa3DIconButton(
@@ -289,13 +310,7 @@ fun AssistantScreen(
             Paisa3DIconButton(
                 icon = Icons.AutoMirrored.Rounded.Send,
                 contentDescription = "Send",
-                onClick = {
-                    val toSend = input.trim()
-                    if (toSend.isNotEmpty()) {
-                        onSendMessage(toSend)
-                        input = ""
-                    }
-                },
+                onClick = submitInput,
                 size = 46.dp,
                 depth = 4.dp,
                 palette = Button3DPalette.Emerald

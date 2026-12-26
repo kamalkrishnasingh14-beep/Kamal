@@ -13,10 +13,15 @@ import java.util.UUID
  * Offline Android Text-to-Speech controller powering Touch-to-Speak mode
  * and Listen buttons on AI Assistant responses.
  */
-class SpeechController(context: Context) {
+class SpeechController(
+    context: Context,
+    private val onUnavailable: ((String) -> Unit)? = null
+) {
 
     private var tts: TextToSpeech? = null
-    private var ready = false
+    @Volatile private var ready = false
+    @Volatile private var initFailed = false
+    @Volatile private var pendingText: String? = null
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
@@ -25,50 +30,77 @@ class SpeechController(context: Context) {
         runCatching {
             tts = TextToSpeech(context.applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
-                    val indian = Locale("en", "IN")
-                    val res = tts?.setLanguage(indian)
-                    if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                        tts?.setLanguage(Locale.getDefault())
+                    runCatching {
+                        val indian = Locale.forLanguageTag("en-IN")
+                        val res = tts?.setLanguage(indian)
+                        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                            tts?.setLanguage(Locale.getDefault())
+                        }
+                        tts?.setSpeechRate(0.98f)
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                _isSpeaking.value = true
+                            }
+
+                            override fun onDone(utteranceId: String?) {
+                                _isSpeaking.value = false
+                            }
+
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                _isSpeaking.value = false
+                            }
+                        })
+                        ready = true
+                        pendingText?.let { queued ->
+                            pendingText = null
+                            speak(queued)
+                        }
+                    }.onFailure {
+                        initFailed = true
                     }
-                    tts?.setSpeechRate(0.98f)
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            _isSpeaking.value = true
-                        }
-
-                        override fun onDone(utteranceId: String?) {
-                            _isSpeaking.value = false
-                        }
-
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            _isSpeaking.value = false
-                        }
-                    })
-                    ready = true
+                } else {
+                    initFailed = true
                 }
             }
+        }.onFailure {
+            initFailed = true
         }
     }
 
     fun speak(text: String) {
-        if (!ready || text.isBlank()) return
+        if (text.isBlank()) return
+        if (initFailed) {
+            onUnavailable?.invoke("Text-to-Speech engine is unavailable on this device.")
+            return
+        }
+        if (!ready) {
+            pendingText = text
+            return
+        }
         val spoken = text
             .replace("₹", "rupees ")
             .replace("•", " ")
             .replace("·", ", ")
             .replace("\n", ". ")
         runCatching {
-            tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+            val result = tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+            if (result == TextToSpeech.ERROR) {
+                onUnavailable?.invoke("Could not speak reply. Check your phone's Text-to-Speech settings.")
+            }
+        }.onFailure {
+            onUnavailable?.invoke("Could not speak reply on this device.")
         }
     }
 
     fun stop() {
+        pendingText = null
         runCatching { tts?.stop() }
         _isSpeaking.value = false
     }
 
     fun release() {
+        pendingText = null
         runCatching {
             tts?.stop()
             tts?.shutdown()

@@ -9,4 +9,7 @@
 -keep class com.paisaflow.app.MainActivity { *; }
 -keep class androidx.biometric.** { *; }
 -keep class androidx.activity.result.** { *; }
+-keep class androidx.activity.result.contract.** { *; }
+-keep class com.paisaflow.app.ui.util.Formatters { *; }
+-keep class com.paisaflow.app.ui.state.PaisaFlowViewModel { *; }
 -dontwarn kotlin.jvm.internal.**

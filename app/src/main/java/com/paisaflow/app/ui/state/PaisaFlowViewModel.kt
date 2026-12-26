@@ -155,26 +155,40 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun sendAssistantMessage(query: String, onSpeakReply: ((String) -> Unit)? = null) {
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty()) {
+            emitStatus("Type a question or tap the mic button to speak.")
+            return
+        }
 
         val userMsg = AssistantChatMessage(text = trimmed, isUser = true)
-        val current = uiState.value
-        val monthLabel = Formatters.formatMonthLabel(current.selectedYear, current.selectedMonth)
-        val reply = PaisaFlowAssistant.respond(
-            query = trimmed,
-            allTransactions = current.transactions,
-            monthTransactions = current.monthTransactions,
-            selectedMonthLabel = monthLabel
-        )
+        val reply = runCatching {
+            val current = uiState.value
+            val allTxns = repo.transactions.value.ifEmpty { current.transactions }
+            val monthTxns = allTxns.filter { txn ->
+                val cal = Calendar.getInstance().apply { timeInMillis = txn.timestampMillis }
+                cal.get(Calendar.YEAR) == current.selectedYear && cal.get(Calendar.MONTH) == current.selectedMonth
+            }
+            val monthLabel = Formatters.formatMonthLabel(current.selectedYear, current.selectedMonth)
+            PaisaFlowAssistant.respond(
+                query = trimmed,
+                allTransactions = allTxns,
+                monthTransactions = monthTxns,
+                selectedMonthLabel = monthLabel
+            )
+        }.getOrElse { err ->
+            com.paisaflow.app.data.ai.AssistantReply(
+                text = "Sorry, I hit a local error (${err.javaClass.simpleName}). Try asking \"summary this month\" or \"add expense 250 Swiggy\"."
+            )
+        }
         val botMsg = AssistantChatMessage(text = reply.text, isUser = false)
         _chatMessages.value = _chatMessages.value + userMsg + botMsg
 
         if (reply.createdTransaction != null) {
             viewModelScope.launch {
-                repo.addTransaction(reply.createdTransaction)
+                runCatching { repo.addTransaction(reply.createdTransaction) }
             }
         }
-        onSpeakReply?.invoke(reply.text)
+        runCatching { onSpeakReply?.invoke(reply.text) }
     }
 
     fun clearChat() {

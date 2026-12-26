@@ -80,4 +80,27 @@ class PaisaFlowAssistantTest {
         assertEquals(FlowCategory.FOOD, created.category)
         assertTrue(created.merchant.contains("Zomato", ignoreCase = true))
     }
+
+    @Test
+    fun handlesGreetingsHelpAndBalance() {
+        val hi = PaisaFlowAssistant.respond("Hi", emptyList(), emptyList(), "Dec 2026")
+        assertTrue(hi.text.contains("Hello"))
+
+        val bal = PaisaFlowAssistant.respond("What is my balance?", sampleTxns, sampleTxns, "Dec 2026")
+        assertTrue(bal.text.contains("Net balance"))
+        assertTrue(bal.text.contains("85,000"))
+    }
+
+    @Test
+    fun parsesPaidAndMerchantBeforeAmountCommands() {
+        val paid = PaisaFlowAssistant.respond("Paid 180 Uber", sampleTxns, sampleTxns, "Dec 2026")
+        assertNotNull(paid.createdTransaction)
+        assertEquals(180.0, paid.createdTransaction!!.amount, 0.001)
+        assertEquals(FlowCategory.TRANSPORT, paid.createdTransaction!!.category)
+
+        val merchantFirst = PaisaFlowAssistant.respond("Add Swiggy 250", sampleTxns, sampleTxns, "Dec 2026")
+        assertNotNull(merchantFirst.createdTransaction)
+        assertEquals(250.0, merchantFirst.createdTransaction!!.amount, 0.001)
+        assertTrue(merchantFirst.createdTransaction!!.merchant.contains("Swiggy", ignoreCase = true))
+    }
 }

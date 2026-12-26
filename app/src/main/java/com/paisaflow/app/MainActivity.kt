@@ -5,20 +5,24 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.view.WindowManager
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.IntentCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -46,6 +50,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
@@ -80,18 +85,50 @@ import com.paisaflow.app.ui.theme.TextPrimary
 import com.paisaflow.app.ui.theme.TextSecondary
 import com.paisaflow.app.ui.util.Formatters
 import com.paisaflow.app.ui.util.SpeechController
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : FragmentActivity() {
 
     private lateinit var viewModelRef: PaisaFlowViewModel
+    private lateinit var lockManagerRef: AppLockManager
+
+    private lateinit var filePickerLauncher: ActivityResultLauncher<Intent>
+    private lateinit var speechLauncher: ActivityResultLauncher<Intent>
+    private lateinit var smsPermissionLauncher: ActivityResultLauncher<Array<String>>
+
+    private val pickerErrorFlow = MutableStateFlow<String?>(null)
+    private val voiceAssistantFlow = MutableStateFlow<String?>(null)
+    private val voiceSearchFlow = MutableStateFlow<String?>(null)
+    private var pendingVoiceTarget: String = "assistant"
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val app = application as PaisaFlowApp
+        lockManagerRef = app.appLockManager
         viewModelRef = ViewModelProvider(this)[PaisaFlowViewModel::class.java]
+
+        // Register activity result launchers unconditionally in onCreate (before STARTED)
+        // so Compose recomposition or lock-screen transitions can never unregister them.
+        filePickerLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result -> handleFilePickerResult(result.resultCode, result.data) }
+
+        speechLauncher = registerForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { result -> handleSpeechResult(result.resultCode, result.data) }
+
+        smsPermissionLauncher = registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { results ->
+            viewModelRef.refreshPermissionState()
+            if (results[Manifest.permission.READ_SMS] == true) {
+                viewModelRef.syncSmsInbox()
+            }
+        }
+
         handleIncomingShareIntent(intent)
 
-        val app = application as PaisaFlowApp
         val lastCrash = app.consumeLastCrashSummary()
         if (lastCrash != null) {
             viewModelRef.showStatusMessage("Previous error: $lastCrash")
@@ -102,7 +139,13 @@ class MainActivity : FragmentActivity() {
                 PaisaFlowRoot(
                     activity = this,
                     lockManager = app.appLockManager,
-                    vm = viewModelRef
+                    vm = viewModelRef,
+                    pickerErrorFlow = pickerErrorFlow,
+                    voiceAssistantFlow = voiceAssistantFlow,
+                    voiceSearchFlow = voiceSearchFlow,
+                    onLaunchStatementPicker = ::launchStatementPicker,
+                    onLaunchSpeechToText = ::launchSpeechToText,
+                    onLaunchSmsPermission = ::launchSmsPermissionSafely
                 )
             }
         }
@@ -110,16 +153,189 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingShareIntent(intent)
     }
 
-    private fun handleIncomingShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-            if (!text.isNullOrBlank()) {
-                viewModelRef.handleSharedText(text)
+    @Deprecated("Fallback for devices where ActivityResultRegistry launch fails")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQ_PICK_STATEMENT -> handleFilePickerResult(resultCode, data)
+            REQ_SPEECH_INPUT -> handleSpeechResult(resultCode, data)
+        }
+    }
+
+    private fun handleFilePickerResult(resultCode: Int, data: Intent?) {
+        if (resultCode != Activity.RESULT_OK) return
+        val uri = data?.data
+            ?: data?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        if (uri != null) {
+            viewModelRef.selectTab(PaisaFlowViewModel.TAB_MESSAGES)
+            viewModelRef.importStatementFromUri(contentResolver, uri)
+        } else {
+            viewModelRef.showStatusMessage("No file returned. Try selecting a CSV, XLSX, OFX, or JSON statement.")
+        }
+    }
+
+    private fun handleSpeechResult(resultCode: Int, data: Intent?) {
+        if (resultCode != Activity.RESULT_OK) return
+        val spoken = data
+            ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            ?.firstOrNull()
+            ?.trim()
+        if (!spoken.isNullOrBlank()) {
+            if (pendingVoiceTarget == "search") {
+                voiceSearchFlow.value = spoken
+            } else {
+                voiceAssistantFlow.value = spoken
             }
         }
+    }
+
+    private fun launchStatementPicker() {
+        lockManagerRef.suppressNextAutoLock()
+        val statementMimeTypes = arrayOf(
+            "text/csv",
+            "text/comma-separated-values",
+            "text/tab-separated-values",
+            "text/plain",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-excel",
+            "application/json",
+            "application/octet-stream",
+            "*/*"
+        )
+        val attempts = mutableListOf<Pair<String, Intent>>(
+            "OPEN_DOCUMENT */* + MIME" to Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, statementMimeTypes)
+                addCategory(Intent.CATEGORY_OPENABLE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            "OPEN_DOCUMENT */*" to Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            "GET_CONTENT */*" to Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            "Chooser GET_CONTENT" to Intent.createChooser(
+                Intent(Intent.ACTION_GET_CONTENT).apply {
+                    type = "*/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                },
+                "Select Bank Statement (CSV / Excel / OFX / JSON)"
+            ),
+            "GET_CONTENT */* (any)" to Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "*/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            },
+            "GET_CONTENT text/*" to Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "text/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        )
+        for (pkg in listOf("com.google.android.documentsui", "com.android.documentsui")) {
+            attempts += "DocumentsUI ($pkg)" to Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = "*/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                setPackage(pkg)
+            }
+        }
+
+        val errors = mutableListOf<String>()
+        for ((label, intent) in attempts) {
+            val viaRegistry = runCatching { filePickerLauncher.launch(intent) }
+            if (viaRegistry.isSuccess) return
+            val regErr = viaRegistry.exceptionOrNull()
+
+            @Suppress("DEPRECATION")
+            val viaActivity = runCatching { startActivityForResult(intent, REQ_PICK_STATEMENT) }
+            if (viaActivity.isSuccess) return
+            val actErr = viaActivity.exceptionOrNull()
+
+            val detail = listOfNotNull(
+                regErr?.let { "${it.javaClass.simpleName}: ${it.message ?: "error"}" },
+                actErr?.let { "${it.javaClass.simpleName}: ${it.message ?: "error"}" }
+            ).distinct().joinToString(" / ")
+            errors += "$label → $detail"
+        }
+
+        lockManagerRef.clearSuppressAutoLock()
+        pickerErrorFlow.value =
+            "Your phone could not launch a file picker.\n\n" +
+                "Best alternative (works on all phones):\n" +
+                "1. Open your statement in Files, WhatsApp, Gmail, or Google Drive.\n" +
+                "2. Tap Share → PaisaFlow.\n\n" +
+                "Or paste CSV / OFX / JSON / SMS rows directly in the Import tab.\n\n" +
+                "Details:\n${errors.take(4).joinToString("\n")}"
+    }
+
+    private fun launchSpeechToText(target: String) {
+        pendingVoiceTarget = target
+        lockManagerRef.suppressNextAutoLock()
+        val prompt = if (target == "search") {
+            "Speak merchant, bank, or category"
+        } else {
+            "Ask PaisaFlow AI or say 'add expense 250 Swiggy'"
+        }
+        val intents = listOf(
+            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
+            },
+            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
+            }
+        )
+        for (intent in intents) {
+            if (runCatching { speechLauncher.launch(intent) }.isSuccess) return
+            @Suppress("DEPRECATION")
+            if (runCatching { startActivityForResult(intent, REQ_SPEECH_INPUT) }.isSuccess) return
+        }
+        lockManagerRef.clearSuppressAutoLock()
+        viewModelRef.showStatusMessage("Speech recognition is not installed on this device. Install Google app or type your question.")
+    }
+
+    private fun launchSmsPermissionSafely() {
+        lockManagerRef.suppressNextAutoLock()
+        runCatching {
+            smsPermissionLauncher.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS))
+        }.onFailure { err ->
+            lockManagerRef.clearSuppressAutoLock()
+            viewModelRef.showStatusMessage("Could not request SMS permission: ${err.message ?: err::class.java.simpleName}")
+        }
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val streamUri: Uri? = runCatching {
+            IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        }.getOrNull() ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+        when {
+            streamUri != null -> {
+                viewModelRef.selectTab(PaisaFlowViewModel.TAB_MESSAGES)
+                viewModelRef.importStatementFromUri(contentResolver, streamUri)
+            }
+            !sharedText.isNullOrBlank() -> {
+                viewModelRef.handleSharedText(sharedText)
+            }
+        }
+    }
+
+    companion object {
+        private const val REQ_PICK_STATEMENT = 4101
+        private const val REQ_SPEECH_INPUT = 4102
     }
 }
 
@@ -127,7 +343,13 @@ class MainActivity : FragmentActivity() {
 private fun PaisaFlowRoot(
     activity: FragmentActivity,
     lockManager: AppLockManager,
-    vm: PaisaFlowViewModel = viewModel()
+    vm: PaisaFlowViewModel = viewModel(),
+    pickerErrorFlow: MutableStateFlow<String?>,
+    voiceAssistantFlow: MutableStateFlow<String?>,
+    voiceSearchFlow: MutableStateFlow<String?>,
+    onLaunchStatementPicker: () -> Unit,
+    onLaunchSpeechToText: (String) -> Unit,
+    onLaunchSmsPermission: () -> Unit
 ) {
     val context = LocalContext.current
     val state by vm.uiState.collectAsStateWithLifecycle()
@@ -139,9 +361,14 @@ private fun PaisaFlowRoot(
     val chatMessages by vm.chatMessages.collectAsStateWithLifecycle()
     val categoryFilter by vm.selectedCategoryFilter.collectAsStateWithLifecycle()
     val typeFilter by vm.selectedTypeFilter.collectAsStateWithLifecycle()
+    val pickerErrorDialog by pickerErrorFlow.collectAsStateWithLifecycle()
+    val voiceAssistantText by voiceAssistantFlow.collectAsStateWithLifecycle()
+    val voiceSearchText by voiceSearchFlow.collectAsStateWithLifecycle()
 
     // Offline Text-to-Speech controller (zero permissions)
-    val speechController = remember(context) { SpeechController(context) }
+    val speechController = remember(context, vm) {
+        SpeechController(context) { msg -> vm.showStatusMessage(msg) }
+    }
     val isSpeaking by speechController.isSpeaking.collectAsStateWithLifecycle()
     DisposableEffect(speechController) {
         onDispose { speechController.release() }
@@ -152,10 +379,8 @@ private fun PaisaFlowRoot(
     var showAddSheet by remember { mutableStateOf(false) }
     var showSecuritySheet by remember { mutableStateOf(false) }
     var pinFlowMode by remember { mutableStateOf<PinOverlayMode?>(null) }
-    var pickerErrorDialog by remember { mutableStateOf<String?>(null) }
-    var pendingVoiceTarget by remember { mutableStateOf("assistant") }
-    var voiceAssistantText by remember { mutableStateOf<String?>(null) }
-    var voiceSearchText by remember { mutableStateOf<String?>(null) }
+
+    val isImeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     val biometricAvailable = remember {
         runCatching { BiometricHelper.isBiometricAvailable(context) }.getOrDefault(false)
@@ -207,111 +432,9 @@ private fun PaisaFlowRoot(
         }
     }
 
-    // Zero-permission Speech-to-Text via Android's built-in RecognizerIntent
-    val speechRecognizerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data
-                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()
-                ?.trim()
-            if (!spoken.isNullOrBlank()) {
-                if (pendingVoiceTarget == "search") {
-                    voiceSearchText = spoken
-                } else {
-                    voiceAssistantText = spoken
-                }
-            }
-        }
-    }
-
-    val launchSpeechToText: (String) -> Unit = { target ->
-        pendingVoiceTarget = target
-        lockManager.suppressNextAutoLock()
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            putExtra(
-                RecognizerIntent.EXTRA_PROMPT,
-                if (target == "search") "Speak merchant, bank, or category" else "Ask PaisaFlow AI or say 'add expense 250 Swiggy'"
-            )
-        }
-        runCatching {
-            speechRecognizerLauncher.launch(intent)
-        }.onFailure {
-            lockManager.clearSuppressAutoLock()
-            vm.showStatusMessage("Speech recognition is not available on this device.")
-        }
-    }
-
-    val smsPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        vm.refreshPermissionState()
-        if (results[Manifest.permission.READ_SMS] == true) {
-            vm.syncSmsInbox()
-        }
-    }
-
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val uri = result.data?.data ?: result.data?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-            if (uri != null) {
-                vm.importStatementFromUri(context.contentResolver, uri)
-            } else {
-                vm.showStatusMessage("No file returned. Try selecting a CSV, XLSX, OFX, or JSON statement.")
-            }
-        }
-    }
-
-    val launchStatementPicker: () -> Unit = {
-        lockManager.suppressNextAutoLock()
-        val attempts = listOf(
-            "Chooser GET_CONTENT" to Intent.createChooser(
-                Intent(Intent.ACTION_GET_CONTENT).apply {
-                    type = "*/*"
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                },
-                "Select Bank Statement (CSV / Excel / OFX / JSON)"
-            ),
-            "OPEN_DOCUMENT" to Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = "*/*"
-                addCategory(Intent.CATEGORY_OPENABLE)
-            },
-            "GET_CONTENT text/*" to Intent(Intent.ACTION_GET_CONTENT).apply {
-                type = "text/*"
-                addCategory(Intent.CATEGORY_OPENABLE)
-            }
-        )
-        var launched = false
-        val errors = mutableListOf<String>()
-        for ((label, intent) in attempts) {
-            val res = runCatching { filePickerLauncher.launch(intent) }
-            if (res.isSuccess) {
-                launched = true
-                break
-            } else {
-                errors += "$label: ${res.exceptionOrNull()?.javaClass?.simpleName ?: "error"}"
-            }
-        }
-        if (!launched) {
-            lockManager.clearSuppressAutoLock()
-            pickerErrorDialog = "Could not open file picker.\n\n${errors.joinToString("\n")}\n\nTip: Paste CSV, OFX, JSON, or SMS rows directly in the Import tab."
-        }
-    }
-
-    val launchSmsPermissionSafely: () -> Unit = {
-        lockManager.suppressNextAutoLock()
-        runCatching {
-            smsPermissionLauncher.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS))
-        }.onFailure { err ->
-            lockManager.clearSuppressAutoLock()
-            vm.showStatusMessage("Could not request SMS permission: ${err.message ?: err::class.java.simpleName}")
-        }
-    }
+    val launchStatementPicker = onLaunchStatementPicker
+    val launchSpeechToText = onLaunchSpeechToText
+    val launchSmsPermissionSafely = onLaunchSmsPermission
 
     val triggerRefresh: () -> Unit = {
         if (!state.isSmsInboxEnabled) {
@@ -410,7 +533,7 @@ private fun PaisaFlowRoot(
                         selectedCategory = categoryFilter,
                         selectedType = typeFilter,
                         voiceSearchText = voiceSearchText,
-                        onConsumeVoiceSearch = { voiceSearchText = null },
+                        onConsumeVoiceSearch = { voiceSearchFlow.value = null },
                         onStartVoiceSearch = { launchSpeechToText("search") },
                         onSelectCategory = vm::setCategoryFilter,
                         onSelectType = vm::setTypeFilter,
@@ -422,7 +545,7 @@ private fun PaisaFlowRoot(
                         touchToSpeakEnabled = touchToSpeak,
                         isSpeaking = isSpeaking,
                         voiceInputText = voiceAssistantText,
-                        onConsumeVoiceText = { voiceAssistantText = null },
+                        onConsumeVoiceText = { voiceAssistantFlow.value = null },
                         onToggleTouchToSpeak = { vm.setTouchToSpeak(!touchToSpeak) },
                         onStartVoiceInput = { launchSpeechToText("assistant") },
                         onSendMessage = { q ->
@@ -476,7 +599,7 @@ private fun PaisaFlowRoot(
                 hostState = snackbarHostState,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(horizontal = 16.dp, vertical = 92.dp)
+                    .padding(horizontal = 16.dp, vertical = if (isImeVisible && state.selectedTab == PaisaFlowViewModel.TAB_ASSISTANT) 12.dp else 92.dp)
             ) { data ->
                 Snackbar(
                     snackbarData = data,
@@ -486,12 +609,14 @@ private fun PaisaFlowRoot(
                 )
             }
 
-            Paisa3DNavBar(
-                items = navItems,
-                selectedId = state.selectedTab,
-                onSelect = vm::selectTab,
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
+            if (!(isImeVisible && state.selectedTab == PaisaFlowViewModel.TAB_ASSISTANT)) {
+                Paisa3DNavBar(
+                    items = navItems,
+                    selectedId = state.selectedTab,
+                    onSelect = vm::selectTab,
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
         }
 
         if (isLocked) {
@@ -529,7 +654,7 @@ private fun PaisaFlowRoot(
 
     pickerErrorDialog?.let { details ->
         AlertDialog(
-            onDismissRequest = { pickerErrorDialog = null },
+            onDismissRequest = { pickerErrorFlow.value = null },
             containerColor = SurfaceCard,
             titleContentColor = TextPrimary,
             textContentColor = TextSecondary,
@@ -537,14 +662,14 @@ private fun PaisaFlowRoot(
             text = { Text(details) },
             confirmButton = {
                 TextButton(onClick = {
-                    pickerErrorDialog = null
+                    pickerErrorFlow.value = null
                     vm.selectTab(PaisaFlowViewModel.TAB_MESSAGES)
                 }) {
                     Text("Use Paste / Share", color = EmeraldPrimary)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { pickerErrorDialog = null }) {
+                TextButton(onClick = { pickerErrorFlow.value = null }) {
                     Text("Close", color = TextSecondary)
                 }
             }

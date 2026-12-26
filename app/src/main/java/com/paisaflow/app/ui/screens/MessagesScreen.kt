@@ -247,6 +247,12 @@ fun MessagesScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    Text(
+                        text = "Tip: If your phone has no file picker, open the statement in Files, WhatsApp, Gmail, or Drive → Share → PaisaFlow.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+
                     state.lastScanSummary?.let { s ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -344,12 +350,12 @@ fun MessagesScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Share Mode (Messages / UPI Apps)",
+                            text = "Share Mode (Files / Messages / UPI Apps)",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary
                         )
                         Text(
-                            text = "Select any bank SMS or receipt in Messages, GPay, PhonePe, or Paytm → tap Share → PaisaFlow.",
+                            text = "Share any CSV, Excel (.xlsx), OFX, JSON statement or bank SMS from Files, WhatsApp, Gmail, Drive, or Messages → PaisaFlow.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )

@@ -46,6 +46,18 @@ object PaisaFlowAssistant {
             return AssistantReply("Ask me about your spending, income, banks, categories, or say \"add expense 250 Swiggy\".")
         }
 
+        // 0. Greetings & help
+        if (Regex("^(hi|hello|hey|namaste|good morning|good afternoon|good evening|help|what can you do)\\b[!?.\\s]*$").matches(lower)) {
+            return AssistantReply(
+                "Hello! I'm ready to help. You can ask:\n" +
+                    "• \"Summary this month\" or \"Balance\"\n" +
+                    "• \"Food spending\" or \"UPI total\"\n" +
+                    "• \"Top category\" or \"Biggest expense\"\n" +
+                    "• \"HDFC summary\" or \"Last 5 transactions\"\n" +
+                    "• \"Add expense 250 Swiggy\" or \"Received 5000 salary\""
+            )
+        }
+
         // 1. Voice / text command to add a transaction directly
         tryParseAddCommand(raw)?.let { txn ->
             val verb = if (txn.type == TransactionType.CREDIT) "income" else "expense"
@@ -64,7 +76,7 @@ object PaisaFlowAssistant {
 
         if (scope.isEmpty()) {
             return AssistantReply(
-                "You have no transactions yet. Upload a CSV, Excel (.xlsx), OFX, or JSON bank statement in the Import tab, or say \"add expense 250 Swiggy\"."
+                "You have no transactions yet. Upload a CSV, Excel (.xlsx), OFX, or JSON bank statement in the Import tab, share a statement from Files/WhatsApp, or say \"add expense 250 Swiggy\"."
             )
         }
 
@@ -74,12 +86,8 @@ object PaisaFlowAssistant {
 
         // 2. Bank-specific query
         val matchedBank = SupportedBanks.detectBank(lower)
-        if (matchedBank != null && (lower.contains("bank") || lower.contains("hdfc") || lower.contains("icici") ||
-                lower.contains("sbi") || lower.contains("axis") || lower.contains("kotak") ||
-                lower.contains("pnb") || lower.contains("baroda") || lower.contains("idfc") ||
-                lower.contains("yes") || lower.contains("indusind") || lower.contains("federal") ||
-                lower.contains("canara") || lower.contains("paytm"))
-        ) {
+        val hasBankWord = Regex("\\b(bank|hdfc|icici|sbi|axis|kotak|pnb|baroda|idfc|yes bank|indusind|federal|canara|paytm)\\b").containsMatchIn(lower)
+        if (matchedBank != null && hasBankWord) {
             val bankTxns = scope.filter { (it.bankName ?: "").equals(matchedBank, ignoreCase = true) }
             if (bankTxns.isEmpty()) {
                 return AssistantReply("No transactions found for $matchedBank in $scopeLabel.")
@@ -177,7 +185,17 @@ object PaisaFlowAssistant {
             return AssistantReply(tip)
         }
 
-        // 9. Merchant search fallback
+        // 9. Explicit income / expense / balance query
+        if (lower.contains("balance") || lower.contains("net flow") || lower.contains("how much") ||
+            lower.contains("total income") || lower.contains("total expense") || lower.contains("total spent")
+        ) {
+            val savingsRate = if (income > 0) " (${((net / income) * 100).toInt()}% savings rate)" else ""
+            return AssistantReply(
+                "For $scopeLabel: Net balance ${Formatters.formatInr(net)}$savingsRate · Income ${Formatters.formatInr(income)} · Expenses ${Formatters.formatInr(expense)} across ${scope.size} transactions."
+            )
+        }
+
+        // 10. Merchant search fallback
         val merchantMatches = scope.filter {
             lower.length >= 3 && (it.merchant.lowercase(Locale.ROOT).contains(lower) ||
                 lower.contains(it.merchant.lowercase(Locale.ROOT)))
@@ -189,7 +207,7 @@ object PaisaFlowAssistant {
             )
         }
 
-        // 10. Default summary
+        // 11. Default summary
         val savingsRate = if (income > 0) " (${((net / income) * 100).toInt()}% savings rate)" else ""
         val topExpense = scope.filter { it.type == TransactionType.DEBIT }
             .groupBy { it.category }
@@ -202,7 +220,9 @@ object PaisaFlowAssistant {
 
     private fun tryParseAddCommand(raw: String): MoneyTransaction? {
         val lower = raw.lowercase(Locale.ROOT)
-        val isAdd = lower.startsWith("add ") || lower.startsWith("log ") || lower.startsWith("spent ") || lower.startsWith("received ")
+        val isAdd = lower.startsWith("add ") || lower.startsWith("log ") ||
+            lower.startsWith("spent ") || lower.startsWith("paid ") ||
+            lower.startsWith("bought ") || lower.startsWith("received ")
         if (!isAdd) return null
 
         val amtMatch = Regex("(?:rs\\.?|inr|₹)?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)").find(lower) ?: return null
@@ -215,8 +235,14 @@ object PaisaFlowAssistant {
         val afterAmt = raw.substring(amtMatch.range.last + 1)
             .replace(Regex("^(?:for|on|at|to|from|rupees?|rs\\.?|inr|expense|income)\\s+", RegexOption.IGNORE_CASE), "")
             .trim()
-        val merchant = afterAmt.ifBlank { if (isCredit) "Income Entry" else "Expense Entry" }
-            .split(" ").take(4).joinToString(" ")
+        val beforeAmt = raw.substring(0, amtMatch.range.first)
+            .replace(Regex("^(?:add|log|spent|paid|bought|received|expense|income|for|on|at|to|from|rupees?|rs\\.?|inr)\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\b(?:add|log|spent|paid|bought|received|expense|income|for|on|at|to|from|rupees?|rs\\.?|inr)\\b", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val merchantSource = afterAmt.ifBlank { beforeAmt }
+        val merchant = merchantSource.ifBlank { if (isCredit) "Income Entry" else "Expense Entry" }
+            .split(" ").filter { it.isNotBlank() }.take(4).joinToString(" ")
             .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
         val category = TransactionCategorizer.categorize(merchant, raw, type)
 
