@@ -1,0 +1,1 @@
+# PaisaFlow ProGuard rules
