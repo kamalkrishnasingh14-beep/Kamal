@@ -46,7 +46,8 @@ data class PaisaFlowUiState(
         incomeByCategory = emptyList()
     ),
     val rules: List<MerchantRule> = emptyList(),
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val statusMessageId: Long = 0L
 )
 
 class PaisaFlowViewModel(application: Application) : AndroidViewModel(application) {
@@ -59,7 +60,8 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     )
     private val _hasPermission = MutableStateFlow(repo.hasReadSmsPermission())
     private val _isScanning = MutableStateFlow(false)
-    private val _statusMessage = MutableStateFlow<String?>(null)
+    private val _statusEvent = MutableStateFlow<Pair<Long, String>?>(null)
+    private var statusSeq = 0L
     private val _pendingSharedText = MutableStateFlow<String?>(null)
     val pendingSharedText: StateFlow<String?> = _pendingSharedText
 
@@ -79,9 +81,9 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             _selectedMonthYear,
             _hasPermission,
             _isScanning,
-            _statusMessage
-        ) { tab, my, perm, scanning, msg ->
-            InternalFlags(tab, my.first, my.second, perm, scanning, msg)
+            _statusEvent
+        ) { tab, my, perm, scanning, event ->
+            InternalFlags(tab, my.first, my.second, perm, scanning, event?.second, event?.first ?: 0L)
         }
     ) { allTxns, rules, lastScan, autoCapture, flags ->
         val monthTxns = allTxns.filter { txn ->
@@ -102,7 +104,8 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             monthTransactions = monthTxns,
             monthlySummary = summary,
             rules = rules,
-            statusMessage = flags.statusMessage
+            statusMessage = flags.statusMessage,
+            statusMessageId = flags.statusMessageId
         )
     }.stateIn(
         scope = viewModelScope,
@@ -113,6 +116,11 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             autoCaptureEnabled = repo.isAutoCaptureEnabled()
         )
     )
+
+    private fun emitStatus(message: String) {
+        statusSeq += 1L
+        _statusEvent.value = statusSeq to message
+    }
 
     fun refreshPermissionState() {
         _hasPermission.value = repo.hasReadSmsPermission()
@@ -150,7 +158,7 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     fun syncSmsInbox() {
         refreshPermissionState()
         if (!_hasPermission.value) {
-            _statusMessage.value = "Grant SMS permission to fetch money flow from messages."
+            emitStatus("Grant SMS permission to fetch money flow from messages.")
             return
         }
         if (_isScanning.value) return
@@ -158,13 +166,15 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             _isScanning.value = true
             try {
                 val summary = repo.syncSmsInbox()
-                _statusMessage.value = if (summary.newlyAdded > 0) {
-                    "Added ${summary.newlyAdded} new transactions from ${summary.totalMessagesRead} messages."
-                } else {
-                    "Scanned ${summary.totalMessagesRead} messages — everything is up to date."
-                }
+                emitStatus(
+                    if (summary.newlyAdded > 0) {
+                        "Added ${summary.newlyAdded} new transactions from ${summary.totalMessagesRead} messages."
+                    } else {
+                        "Scanned ${summary.totalMessagesRead} messages — everything is up to date."
+                    }
+                )
             } catch (e: Exception) {
-                _statusMessage.value = "Could not scan SMS inbox: ${e.message ?: "Unknown error"}"
+                emitStatus("Could not scan SMS inbox: ${e.message ?: "Unknown error"}")
             } finally {
                 _isScanning.value = false
             }
@@ -184,7 +194,7 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun showStatusMessage(message: String) {
-        _statusMessage.value = message
+        emitStatus(message)
     }
 
     fun refreshLocalData() {
@@ -192,7 +202,7 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             runCatching {
                 withContext(Dispatchers.IO) { repo.refreshFromDb() }
             }.onFailure { err ->
-                _statusMessage.value = "Refresh failed: ${err.message ?: err::class.java.simpleName}"
+                emitStatus("Refresh failed: ${err.message ?: err::class.java.simpleName}")
             }
         }
     }
@@ -238,21 +248,23 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
                 }
 
                 val csvContent = readResult.getOrElse { err ->
-                    _statusMessage.value = err.message ?: "Could not read selected file."
+                    emitStatus(err.message ?: "Could not read selected file.")
                     return@launch
                 }
 
                 val summary = repo.importCsvStatement(csvContent)
-                _statusMessage.value = when {
-                    summary.newlyAdded > 0 ->
-                        "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
-                    summary.transactionsParsed > 0 ->
-                        "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
-                    else ->
-                        "No bank/UPI transaction rows found. Check that the file is a CSV statement."
-                }
+                emitStatus(
+                    when {
+                        summary.newlyAdded > 0 ->
+                            "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
+                        summary.transactionsParsed > 0 ->
+                            "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
+                        else ->
+                            "No bank/UPI transaction rows found. Check that the file is a CSV statement."
+                    }
+                )
             } catch (t: Throwable) {
-                _statusMessage.value = "Could not import CSV: ${t.message ?: t::class.java.simpleName}"
+                emitStatus("Could not import CSV: ${t.message ?: t::class.java.simpleName}")
             } finally {
                 _isScanning.value = false
             }
@@ -265,16 +277,18 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             _isScanning.value = true
             try {
                 val summary = repo.importCsvStatement(csvContent)
-                _statusMessage.value = when {
-                    summary.newlyAdded > 0 ->
-                        "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
-                    summary.transactionsParsed > 0 ->
-                        "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
-                    else ->
-                        "No bank/UPI transaction rows found in this CSV file."
-                }
+                emitStatus(
+                    when {
+                        summary.newlyAdded > 0 ->
+                            "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
+                        summary.transactionsParsed > 0 ->
+                            "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
+                        else ->
+                            "No bank/UPI transaction rows found in this CSV file."
+                    }
+                )
             } catch (t: Throwable) {
-                _statusMessage.value = "Could not read CSV statement: ${t.message ?: "Unknown error"}"
+                emitStatus("Could not read CSV statement: ${t.message ?: "Unknown error"}")
             } finally {
                 _isScanning.value = false
             }
@@ -288,21 +302,26 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     fun previewSms(sender: String, body: String): MoneyTransaction? =
         repo.parsePreview(sender, body)
 
+    fun previewCsv(text: String): List<MoneyTransaction> =
+        if (text.contains("\n") && text.contains(",")) repo.previewCsv(text) else emptyList()
+
     fun saveParsedSms(txn: MoneyTransaction) {
         viewModelScope.launch {
             val added = repo.addTransaction(txn.copy(source = TransactionSource.PASTE))
-            _statusMessage.value = if (added) {
-                "Saved ${txn.merchant} under ${txn.category.displayName}."
-            } else {
-                "This transaction is already in PaisaFlow."
-            }
+            emitStatus(
+                if (added) {
+                    "Saved ${txn.merchant} under ${txn.category.displayName}."
+                } else {
+                    "This transaction is already in PaisaFlow."
+                }
+            )
         }
     }
 
     fun addManualTransaction(txn: MoneyTransaction) {
         viewModelScope.launch {
             repo.addTransaction(txn)
-            _statusMessage.value = "Added ${txn.merchant} (${txn.category.shortName})."
+            emitStatus("Added ${txn.merchant} (${txn.category.shortName}).")
         }
     }
 
@@ -316,30 +335,32 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             repo.updateTransaction(txn.id, merchant, category, note)
             repo.updateTransactionCategory(txn.copy(merchant = merchant), category, rememberMerchant)
-            _statusMessage.value = if (rememberMerchant) {
-                "Updated to ${category.displayName} & saved merchant rule."
-            } else {
-                "Updated category to ${category.displayName}."
-            }
+            emitStatus(
+                if (rememberMerchant) {
+                    "Updated to ${category.displayName} & saved merchant rule."
+                } else {
+                    "Updated category to ${category.displayName}."
+                }
+            )
         }
     }
 
     fun deleteTransaction(txnId: String) {
         viewModelScope.launch {
             repo.deleteTransaction(txnId)
-            _statusMessage.value = "Transaction removed."
+            emitStatus("Transaction removed.")
         }
     }
 
     fun deleteRule(merchantKey: String) {
         viewModelScope.launch {
             repo.deleteRule(merchantKey)
-            _statusMessage.value = "Merchant rule deleted."
+            emitStatus("Merchant rule deleted.")
         }
     }
 
     fun clearStatusMessage() {
-        _statusMessage.value = null
+        _statusEvent.value = null
     }
 
     private fun buildMonthlySummary(
@@ -395,7 +416,8 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
         val month: Int,
         val hasPermission: Boolean,
         val isScanning: Boolean,
-        val statusMessage: String?
+        val statusMessage: String?,
+        val statusMessageId: Long
     )
 
     companion object {

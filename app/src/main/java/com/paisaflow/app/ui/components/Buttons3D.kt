@@ -211,7 +211,7 @@ fun Paisa3DButton(
                 indication = null,
                 enabled = isInteractive
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                runCatching { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
                 onClick()
             }
             .padding(bottom = depth)
@@ -353,7 +353,7 @@ fun Paisa3DIconButton(
                 indication = null,
                 enabled = enabled
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                runCatching { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
                 onClick()
             }
     ) {
@@ -444,7 +444,7 @@ fun Paisa3DPillButton(
                 interactionSource = interactionSource,
                 indication = null
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                runCatching { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
                 onClick()
             }
             .padding(bottom = targetDepth)
@@ -545,7 +545,7 @@ fun Paisa3DFloatingActionButton(
                 interactionSource = interactionSource,
                 indication = null
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                runCatching { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
                 onClick()
             }
     ) {
@@ -648,7 +648,7 @@ fun Paisa3DNavBar(
                             interactionSource = interactionSource,
                             indication = null
                         ) {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            runCatching { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
                             onSelect(item.id)
                         }
                         .padding(bottom = 3.dp),

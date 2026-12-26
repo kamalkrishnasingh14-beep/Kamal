@@ -80,6 +80,8 @@ fun MessagesScreen(
     onImportCsv: () -> Unit,
     onToggleAutoCapture: (Boolean) -> Unit,
     onPreviewSms: (String, String) -> MoneyTransaction?,
+    onPreviewCsv: (String) -> List<MoneyTransaction>,
+    onImportCsvText: (String) -> Unit,
     onSaveParsedSms: (MoneyTransaction) -> Unit,
     onDeleteRule: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -95,8 +97,16 @@ fun MessagesScreen(
         }
     }
 
-    val preview = remember(senderInput, smsBodyInput, state.rules) {
-        if (smsBodyInput.isBlank()) null else onPreviewSms(senderInput, smsBodyInput)
+    val csvPreview = remember(smsBodyInput, state.rules) {
+        if (smsBodyInput.contains("\n") && smsBodyInput.contains(",")) {
+            onPreviewCsv(smsBodyInput)
+        } else {
+            emptyList()
+        }
+    }
+
+    val preview = remember(senderInput, smsBodyInput, state.rules, csvPreview) {
+        if (smsBodyInput.isBlank() || csvPreview.isNotEmpty()) null else onPreviewSms(senderInput, smsBodyInput)
     }
 
     LazyColumn(
@@ -382,14 +392,14 @@ fun MessagesScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Paste & Categorize SMS",
+                            text = "Paste SMS or CSV Rows",
                             style = MaterialTheme.typography.titleMedium,
                             color = TextPrimary,
                             fontWeight = FontWeight.Bold
                         )
                     }
                     Text(
-                        text = "Paste any bank/UPI alert or tap a sample chip below to see live extraction and auto-categorization.",
+                        text = "Paste any bank/UPI SMS, multi-line CSV statement text, or tap a sample chip below.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -420,16 +430,43 @@ fun MessagesScreen(
                     OutlinedTextField(
                         value = smsBodyInput,
                         onValueChange = { smsBodyInput = it },
-                        label = { Text("SMS Message Body") },
+                        label = { Text("SMS Message or CSV Statement Text") },
                         minLines = 3,
-                        maxLines = 5,
+                        maxLines = 6,
                         shape = RoundedCornerShape(14.dp),
                         colors = paisaTextFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
 
                     if (smsBodyInput.isNotBlank()) {
-                        if (preview != null) {
+                        if (csvPreview.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(SurfaceInset)
+                                    .border(1.dp, EmeraldPrimary.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "Detected ${csvPreview.size} CSV transactions ready to import",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = EmeraldPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Paisa3DButton(
+                                    text = "Import All ${csvPreview.size} Transactions",
+                                    onClick = {
+                                        onImportCsvText(smsBodyInput)
+                                        smsBodyInput = ""
+                                    },
+                                    icon = Icons.Rounded.Save,
+                                    palette = Button3DPalette.Emerald,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        } else if (preview != null) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -478,7 +515,7 @@ fun MessagesScreen(
                             }
                         } else {
                             Text(
-                                text = "Not recognized as a financial debit/credit SMS (OTPs, promos, and failed alerts are ignored).",
+                                text = "Not recognized as a financial debit/credit SMS or CSV statement (OTPs, promos, and failed alerts are ignored).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = CoralExpense
                             )

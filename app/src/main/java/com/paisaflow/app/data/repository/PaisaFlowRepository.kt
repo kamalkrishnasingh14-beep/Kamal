@@ -164,6 +164,10 @@ class PaisaFlowRepository(context: Context) {
         )
     }
 
+    fun previewCsv(csvContent: String): List<MoneyTransaction> {
+        return CsvStatementParser.parseCsv(csvContent, ruleMap())
+    }
+
     suspend fun addTransaction(txn: MoneyTransaction): Boolean = withContext(Dispatchers.IO) {
         val inserted = db.insertTransactionIfNew(txn)
         if (inserted) refreshFromDb()

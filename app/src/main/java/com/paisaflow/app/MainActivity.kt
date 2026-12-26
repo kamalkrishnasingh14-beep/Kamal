@@ -1,7 +1,7 @@
 package com.paisaflow.app
 
-import android.app.Activity
 import android.Manifest
+import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -28,10 +28,13 @@ import androidx.compose.material.icons.rounded.DonutLarge
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +74,7 @@ import com.paisaflow.app.ui.theme.ObsidianBg
 import com.paisaflow.app.ui.theme.PaisaFlowTheme
 import com.paisaflow.app.ui.theme.SurfaceCard
 import com.paisaflow.app.ui.theme.TextPrimary
+import com.paisaflow.app.ui.theme.TextSecondary
 
 class MainActivity : FragmentActivity() {
 
@@ -133,6 +137,7 @@ private fun PaisaFlowRoot(
     var showAddSheet by remember { mutableStateOf(false) }
     var showSecuritySheet by remember { mutableStateOf(false) }
     var pinFlowMode by remember { mutableStateOf<PinOverlayMode?>(null) }
+    var pickerErrorDialog by remember { mutableStateOf<String?>(null) }
 
     val biometricAvailable = remember {
         runCatching { BiometricHelper.isBiometricAvailable(context) }.getOrDefault(false)
@@ -191,44 +196,63 @@ private fun PaisaFlowRoot(
         }
     }
 
-    // Primary SAF document picker (reads off main thread inside ViewModel with size cap)
-    val openDocLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            vm.importCsvFromUri(context.contentResolver, uri)
-        }
-    }
-
-    // Fallback ACTION_GET_CONTENT picker for devices/ROMs where OpenDocument is unavailable
-    val getContentFallbackLauncher = rememberLauncherForActivityResult(
+    // Universal file picker launcher handling both data URI and ClipData URI
+    val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            val uri = result.data?.data
+            val uri = result.data?.data ?: result.data?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
             if (uri != null) {
                 vm.importCsvFromUri(context.contentResolver, uri)
+            } else {
+                vm.showStatusMessage("No file returned from picker. Try selecting a .csv file or pasting CSV rows.")
             }
         }
     }
 
+    // 3-tier universal picker:
+    // 1. ACTION_GET_CONTENT (*/* + CATEGORY_OPENABLE) wrapped in chooser (widest OEM compatibility)
+    // 2. ACTION_OPEN_DOCUMENT (*/* + CATEGORY_OPENABLE, no EXTRA_MIME_TYPES bug)
+    // 3. ACTION_GET_CONTENT (text/* + CATEGORY_OPENABLE)
     val launchCsvPicker: () -> Unit = {
         lockManager.suppressNextAutoLock()
-        val primaryLaunched = runCatching {
-            openDocLauncher.launch(arrayOf("*/*"))
-        }.isSuccess
-
-        if (!primaryLaunched) {
-            val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+        val attempts = listOf(
+            "Chooser GET_CONTENT" to Intent.createChooser(
+                Intent(Intent.ACTION_GET_CONTENT).apply {
+                    type = "*/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                },
+                "Select Bank / UPI CSV Statement"
+            ),
+            "OPEN_DOCUMENT" to Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 type = "*/*"
                 addCategory(Intent.CATEGORY_OPENABLE)
+            },
+            "GET_CONTENT text/*" to Intent(Intent.ACTION_GET_CONTENT).apply {
+                type = "text/*"
+                addCategory(Intent.CATEGORY_OPENABLE)
             }
-            val fallbackLaunched = runCatching {
-                getContentFallbackLauncher.launch(fallbackIntent)
-            }.isSuccess
+        )
 
-            if (!fallbackLaunched) {
-                vm.showStatusMessage("No file picker found on this device. Use Share or Paste SMS instead.")
+        var launched = false
+        val errors = mutableListOf<String>()
+        for ((label, intent) in attempts) {
+            val result = runCatching { filePickerLauncher.launch(intent) }
+            if (result.isSuccess) {
+                launched = true
+                break
+            } else {
+                val err = result.exceptionOrNull()
+                errors += "$label: ${err?.javaClass?.simpleName ?: "error"}"
+            }
+        }
+
+        if (!launched) {
+            lockManager.clearSuppressAutoLock()
+            pickerErrorDialog = buildString {
+                append("Could not open your phone's file picker.\n\n")
+                append(errors.joinToString("\n"))
+                append("\n\nTip: You can copy your CSV statement rows or bank SMS text and paste them directly in the Import tab.")
             }
         }
     }
@@ -240,11 +264,11 @@ private fun PaisaFlowRoot(
                 arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
             )
         }.onFailure { err ->
+            lockManager.clearSuppressAutoLock()
             vm.showStatusMessage("Could not request SMS permission: ${err.message ?: err::class.java.simpleName}")
         }
     }
 
-    // Refresh button: Play-Safe refreshes local DB + checks clipboard for copied UPI/bank SMS (zero permissions, zero crash)
     val triggerRefresh: () -> Unit = {
         if (!state.isSmsInboxEnabled) {
             vm.refreshLocalData()
@@ -258,9 +282,11 @@ private fun PaisaFlowRoot(
                 }
             }.getOrNull()
 
-            if (!clipboardText.isNullOrBlank() && vm.previewSms("", clipboardText) != null) {
+            if (!clipboardText.isNullOrBlank() &&
+                (vm.previewSms("", clipboardText) != null || vm.previewCsv(clipboardText).isNotEmpty())
+            ) {
                 vm.handleSharedText(clipboardText)
-                vm.showStatusMessage("Found a bank/UPI message in clipboard — review & tap Save.")
+                vm.showStatusMessage("Found transaction text in clipboard — review & tap Save/Import.")
             } else {
                 vm.showStatusMessage("Refreshed. Copy a bank SMS or tap Import CSV to add transactions.")
             }
@@ -271,7 +297,7 @@ private fun PaisaFlowRoot(
         }
     }
 
-    LaunchedEffect(state.statusMessage) {
+    LaunchedEffect(state.statusMessageId) {
         val msg = state.statusMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(
             message = msg,
@@ -351,6 +377,8 @@ private fun PaisaFlowRoot(
                         onImportCsv = launchCsvPicker,
                         onToggleAutoCapture = vm::setAutoCapture,
                         onPreviewSms = vm::previewSms,
+                        onPreviewCsv = vm::previewCsv,
+                        onImportCsvText = vm::importCsvContent,
                         onSaveParsedSms = vm::saveParsedSms,
                         onDeleteRule = vm::deleteRule
                     )
@@ -426,6 +454,30 @@ private fun PaisaFlowRoot(
                 onCancel = { pinFlowMode = null }
             )
         }
+    }
+
+    pickerErrorDialog?.let { details ->
+        AlertDialog(
+            onDismissRequest = { pickerErrorDialog = null },
+            containerColor = SurfaceCard,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("File Picker Unavailable") },
+            text = { Text(details) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pickerErrorDialog = null
+                    vm.selectTab(PaisaFlowViewModel.TAB_MESSAGES)
+                }) {
+                    Text("Use Paste / Share", color = EmeraldPrimary)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pickerErrorDialog = null }) {
+                    Text("Close", color = TextSecondary)
+                }
+            }
+        )
     }
 
     if (!isLocked && pinFlowMode == null) {

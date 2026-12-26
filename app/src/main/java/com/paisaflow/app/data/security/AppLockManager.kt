@@ -43,6 +43,10 @@ class AppLockManager(context: Context) {
         suppressNextLock = true
     }
 
+    fun clearSuppressAutoLock() {
+        suppressNextLock = false
+    }
+
     private fun shouldStartLocked(): Boolean {
         val s = _settings.value
         return s.appLockEnabled && s.hasPin
