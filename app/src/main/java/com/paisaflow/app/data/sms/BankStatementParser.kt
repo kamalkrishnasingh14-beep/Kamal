@@ -16,6 +16,7 @@ import java.util.zip.ZipInputStream
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
 import org.w3c.dom.Node
+import org.w3c.dom.NodeList
 
 enum class StatementFormat(val label: String, val extensions: String) {
     CSV("CSV", ".csv"),
@@ -90,7 +91,10 @@ object SupportedBanks {
         "union bank" to "Union Bank",
         "paytm" to "Paytm Bank",
         "phonepe" to "PhonePe",
-        "gpay" to "Google Pay"
+        "gpay" to "Google Pay",
+        "google pay" to "Google Pay",
+        "billdesk" to "BillDesk",
+        "payu" to "PayU"
     )
 
     fun detectBank(hint: String, selectedBank: String? = null): String? {
@@ -117,23 +121,82 @@ data class ParsedStatementResult(
 )
 
 /**
- * Multi-bank, multi-format statement parser supporting:
+ * Universal multi-bank, multi-format statement parser supporting:
  * - CSV (comma, semicolon, pipe, tab delimited)
- * - Excel XLSX (pure-JVM OOXML zip+XML parser, zero heavy dependencies)
+ * - Excel XLSX (pure-JVM OOXML zip+XML parser across all worksheets, zero heavy dependencies)
  * - TSV / TXT bank exports
  * - OFX / QFX bank statement files
  * - JSON transaction export arrays
+ *
+ * Uses two-stage column detection:
+ * 1. Broad semantic header scoring (handles arbitrary phrasing like "Amount (INR)", "Merchant / Payee",
+ *    "Ref / RRN", "Value Dt", "Paid Out", "Particulars", etc.).
+ * 2. Content-based heuristic inference (works even with unknown/non-English headers or headerless files).
  */
 object BankStatementParser {
 
     private val dateFormats = listOf(
-        "dd/MM/yyyy", "dd/MM/yy",
-        "dd-MM-yyyy", "dd-MM-yy",
-        "yyyy-MM-dd", "yyyy/MM/dd",
-        "dd MMM yyyy", "dd MMM yy",
-        "dd-MMM-yyyy", "dd-MMM-yy",
-        "dd/MMM/yyyy", "dd/MMM/yy",
-        "MM/dd/yyyy", "yyyyMMdd"
+        "yyyy-MM-dd", "yyyy/MM/dd", "yyyy.MM.dd",
+        "dd/MM/yyyy", "d/M/yyyy", "dd/MM/yy", "d/M/yy",
+        "dd-MM-yyyy", "d-M-yyyy", "dd-MM-yy", "d-M-yy",
+        "dd.MM.yyyy", "d.M.yyyy",
+        "dd MMM yyyy", "d MMM yyyy", "dd MMM yy", "d MMM yy",
+        "dd-MMM-yyyy", "d-MMM-yyyy", "dd-MMM-yy", "d-MMM-yy",
+        "dd/MMM/yyyy", "d/MMM/yyyy", "dd/MMM/yy", "d/MMM/yy",
+        "MMM dd yyyy", "MMM d yyyy", "MMM dd, yyyy", "MMM d, yyyy",
+        "MM/dd/yyyy", "M/d/yyyy", "MM-dd-yyyy",
+        "yyyyMMdd"
+    )
+
+    private val debitHeaderTokens = listOf(
+        "debit", "withdrawal", "withdraw", "withdrawn", "paid out", "money out",
+        "outflow", "expense", "spent", "spending", "charge", "debit amt", "dr amt",
+        "dr amount", "purchase", "payout"
+    )
+    private val creditHeaderTokens = listOf(
+        "credit", "deposit", "paid in", "money in", "inflow", "income",
+        "received", "receipt amt", "credit amt", "cr amt", "cr amount", "refund"
+    )
+    private val amountHeaderTokens = listOf(
+        "amount", "amt", "total", "value", "price", "cost", "sum", "net",
+        "inr", "rs", "rupee", "usd", "eur", "gbp", "currency", "figure", "money"
+    )
+    private val dateHeaderTokens = listOf(
+        "date", "dt", "when", "day", "time", "timestamp", "posted", "posting", "created", "period"
+    )
+    private val descHeaderTokens = listOf(
+        "merchant", "payee", "narration", "description", "particular", "counterparty",
+        "vendor", "beneficiary", "party", "name", "item", "title", "detail",
+        "purpose", "subject", "what", "who", "where", "shop", "store", "memo",
+        "remark", "label", "summary", "transaction"
+    )
+    private val typeHeaderTokens = listOf(
+        "type", "dr cr", "cr dr", "drcr", "crdr", "direction", "flow", "polarity", "kind", "nature", "indicator"
+    )
+    private val modeHeaderTokens = listOf(
+        "payment mode", "pay mode", "mode", "method", "channel", "via", "instrument", "rail", "medium", "payment method"
+    )
+    private val accountHeaderTokens = listOf(
+        "account", "acct", "acc", "bank", "card", "wallet", "issuer", "institution", "paid from", "source", "from account"
+    )
+    private val refHeaderTokens = listOf(
+        "ref", "rrn", "utr", "chq", "cheque", "txn id", "transaction id", "trans id",
+        "order id", "invoice", "receipt", "trace", "auth", "reference", "id"
+    )
+    private val balanceHeaderTokens = listOf(
+        "balance", "bal", "closing", "available", "running"
+    )
+    private val categoryHeaderTokens = listOf(
+        "category", "cat", "group", "tag", "bucket", "head", "classification", "class", "segment"
+    )
+    private val noteHeaderTokens = listOf(
+        "note", "notes", "comment", "comments", "extra", "info", "annotation"
+    )
+
+    private val incomeKeywords = listOf(
+        "salary", "payroll", "stipend", "bonus", "dividend", "interest credit",
+        "interest paid", "int.pd", "int pd", "refund", "cashback", "cash back",
+        "reversal", "reimbursement", "received from", "credited", "sal cr", "neft cr"
     )
 
     fun parseBytes(
@@ -166,18 +229,21 @@ object BankStatementParser {
             return ParsedStatementResult(format, bank, 0, emptyList())
         }
 
-        val delimiter = detectDelimiter(lines.take(15))
+        val delimiter = detectDelimiter(lines.take(20))
         val rows = lines.map { splitDelimitedLine(it, delimiter) }
-        val bannerHint = "${fileName.orEmpty()} ${lines.take(12).joinToString(" ")}"
-        val bank = SupportedBanks.detectBank(bannerHint, selectedBank) ?: "Bank Statement"
-        val txns = parseTableRows(rows, bank, format.label, customRules)
-        return ParsedStatementResult(format, bank, rows.size, txns)
+            .filter { row -> row.any { it.isNotBlank() } }
+        val bannerHint = "${fileName.orEmpty()} ${rows.take(12).flatten().joinToString(" ")}"
+        val fallbackBank = SupportedBanks.detectBank(bannerHint, selectedBank) ?: "Bank Statement"
+        val txns = parseTableRows(rows, fallbackBank, selectedBank, format.label, customRules)
+        val resolvedBank = resolveStatementBank(txns, fallbackBank, selectedBank)
+        return ParsedStatementResult(format, resolvedBank, rows.size, txns)
     }
 
     /**
-     * Pure-JVM/Android OOXML (.xlsx) reader: extracts xl/sharedStrings.xml and the first worksheet.
-     * Supports shared strings (t="s"), inline strings (t="inlineStr"), formula string values (t="str"),
-     * numbers, and Excel serial dates.
+     * Pure-JVM/Android OOXML (.xlsx) reader: extracts xl/sharedStrings.xml and evaluates all
+     * worksheets, choosing the sheet containing the most valid transactions.
+     * Supports shared strings (t="s"), inline strings (t="inlineStr"), formula strings (t="str"),
+     * ISO dates (t="d"), prefixed XML namespaces, numbers, and Excel serial dates.
      */
     fun parseXlsx(
         bytes: ByteArray,
@@ -186,35 +252,55 @@ object BankStatementParser {
         customRules: Map<String, FlowCategory> = emptyMap()
     ): ParsedStatementResult {
         var sharedStringsBytes: ByteArray? = null
-        var firstSheetBytes: ByteArray? = null
-        var firstSheetName: String? = null
+        val sheets = mutableListOf<Pair<String, ByteArray>>()
 
         ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
-                val name = entry.name.lowercase(Locale.ROOT)
+                val name = entry.name.replace('\\', '/')
+                val lower = name.lowercase(Locale.ROOT)
                 when {
-                    name == "xl/sharedstrings.xml" -> sharedStringsBytes = zis.readBytes()
-                    name.startsWith("xl/worksheets/sheet") && name.endsWith(".xml") -> {
-                        if (firstSheetName == null || name < firstSheetName!!) {
-                            firstSheetName = name
-                            firstSheetBytes = zis.readBytes()
-                        }
+                    lower == "xl/sharedstrings.xml" || lower.endsWith("/sharedstrings.xml") -> {
+                        sharedStringsBytes = zis.readBytes()
+                    }
+                    lower.startsWith("xl/worksheets/") && lower.endsWith(".xml") -> {
+                        sheets += lower to zis.readBytes()
                     }
                 }
                 zis.closeEntry()
             }
         }
 
-        val sheetData = firstSheetBytes
-            ?: throw IllegalArgumentException("This .xlsx file does not contain a readable worksheet.")
+        if (sheets.isEmpty()) {
+            throw IllegalArgumentException("This .xlsx file does not contain a readable worksheet.")
+        }
 
         val sharedStrings = sharedStringsBytes?.let { parseSharedStrings(ByteArrayInputStream(it)) }.orEmpty()
-        val rows = parseWorksheetRows(ByteArrayInputStream(sheetData), sharedStrings)
-        val bannerHint = "${fileName.orEmpty()} ${rows.take(12).flatten().joinToString(" ")}"
-        val bank = SupportedBanks.detectBank(bannerHint, selectedBank) ?: "Bank Statement"
-        val txns = parseTableRows(rows, bank, StatementFormat.EXCEL_XLSX.label, customRules)
-        return ParsedStatementResult(StatementFormat.EXCEL_XLSX, bank, rows.size, txns)
+        sheets.sortBy { (name, _) ->
+            Regex("(\\d+)").find(name.substringAfterLast('/'))?.groupValues?.getOrNull(1)?.toIntOrNull() ?: Int.MAX_VALUE
+        }
+
+        var bestRows: List<List<String>> = emptyList()
+        var bestTxns: List<MoneyTransaction> = emptyList()
+        var bestFallbackBank = SupportedBanks.detectBank(fileName.orEmpty(), selectedBank) ?: "Bank Statement"
+
+        for ((_, sheetBytes) in sheets) {
+            val rows = runCatching {
+                parseWorksheetRows(ByteArrayInputStream(sheetBytes), sharedStrings)
+            }.getOrDefault(emptyList())
+            if (rows.isEmpty()) continue
+            val bannerHint = "${fileName.orEmpty()} ${rows.take(12).flatten().joinToString(" ")}"
+            val fallbackBank = SupportedBanks.detectBank(bannerHint, selectedBank) ?: "Bank Statement"
+            val txns = parseTableRows(rows, fallbackBank, selectedBank, StatementFormat.EXCEL_XLSX.label, customRules)
+            if (txns.size > bestTxns.size || (bestRows.isEmpty() && rows.isNotEmpty())) {
+                bestRows = rows
+                bestTxns = txns
+                bestFallbackBank = fallbackBank
+            }
+        }
+
+        val resolvedBank = resolveStatementBank(bestTxns, bestFallbackBank, selectedBank)
+        return ParsedStatementResult(StatementFormat.EXCEL_XLSX, resolvedBank, bestRows.size, bestTxns)
     }
 
     fun parseOfx(
@@ -279,6 +365,7 @@ object BankStatementParser {
     /**
      * Lightweight JSON parser avoiding external libraries (works identically on Android & JVM JUnit).
      * Supports top-level JSON array of objects OR {"transactions": [...]}.
+     * Uses flexible key matching so arbitrary field names are recognized.
      */
     fun parseJson(
         content: String,
@@ -286,62 +373,109 @@ object BankStatementParser {
         selectedBank: String = SupportedBanks.AUTO_DETECT,
         customRules: Map<String, FlowCategory> = emptyMap()
     ): ParsedStatementResult {
-        val bank = SupportedBanks.detectBank("${fileName.orEmpty()} ${content.take(500)}", selectedBank)
+        val fallbackBank = SupportedBanks.detectBank("${fileName.orEmpty()} ${content.take(500)}", selectedBank)
             ?: "Bank Statement"
 
         val objMatches = Regex("\\{[^{}]*\\}").findAll(content).map { it.value }.toList()
-        val txns = mutableListOf<MoneyTransaction>()
-        for (obj in objMatches) {
+        val parsedObjs = objMatches.mapNotNull { obj ->
             val fields = parseFlatJsonObject(obj)
-            if (fields.isEmpty()) continue
-            val lower = fields.entries.associate { it.key.lowercase(Locale.ROOT) to it.value }
-            val rawDate = lower["date"] ?: lower["txndate"] ?: lower["txn_date"] ?: lower["transactiondate"] ?: ""
-            val timestamp = parseDate(rawDate) ?: System.currentTimeMillis()
-            val desc = lower["description"] ?: lower["narration"] ?: lower["merchant"] ?: lower["remarks"] ?: lower["memo"] ?: ""
-            if (desc.isBlank()) continue
+            fields.takeIf { it.size >= 2 }
+        }
+        val hasAnyNegative = parsedObjs.any { fields ->
+            val amt = findJsonValue(fields, amountHeaderTokens, exclude = balanceHeaderTokens + refHeaderTokens)
+            amt != null && (parseSignedAmount(amt) ?: 0.0) < 0.0
+        }
+        val hasAnyCrDrSuffix = parsedObjs.any { fields ->
+            val amt = findJsonValue(fields, amountHeaderTokens, exclude = balanceHeaderTokens + refHeaderTokens)
+                ?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            amt.endsWith("CR") || amt.endsWith("DR")
+        }
 
-            val debit = parseAmount(lower["debit"] ?: lower["withdrawal"]) ?: 0.0
-            val credit = parseAmount(lower["credit"] ?: lower["deposit"]) ?: 0.0
+        val txns = mutableListOf<MoneyTransaction>()
+        for (fields in parsedObjs) {
+            val rawDate = findJsonValue(fields, dateHeaderTokens).orEmpty()
+            val timestamp = parseDate(rawDate) ?: continue
+            val desc = findJsonValue(
+                fields,
+                descHeaderTokens,
+                exclude = categoryHeaderTokens + modeHeaderTokens + accountHeaderTokens + refHeaderTokens
+            ).orEmpty()
+            if (desc.length < 2) continue
+
+            val debitVal = parseAmount(findJsonValue(fields, debitHeaderTokens, exclude = dateHeaderTokens + balanceHeaderTokens)) ?: 0.0
+            val creditVal = parseAmount(findJsonValue(fields, creditHeaderTokens, exclude = dateHeaderTokens + balanceHeaderTokens)) ?: 0.0
+            val typeText = findJsonValue(fields, typeHeaderTokens).orEmpty().lowercase(Locale.ROOT)
+            val noteText = findJsonValue(fields, noteHeaderTokens)?.ifBlank { null }
+            val catText = findJsonValue(fields, categoryHeaderTokens).orEmpty()
+
             val (amount, type) = when {
-                debit > 0.0 && credit <= 0.0 -> debit to TransactionType.DEBIT
-                credit > 0.0 && debit <= 0.0 -> credit to TransactionType.CREDIT
+                debitVal > 0.0 && creditVal <= 0.0 -> debitVal to TransactionType.DEBIT
+                creditVal > 0.0 && debitVal <= 0.0 -> creditVal to TransactionType.CREDIT
                 else -> {
-                    val rawAmt = lower["amount"] ?: lower["txnamount"] ?: continue
+                    val rawAmt = findJsonValue(fields, amountHeaderTokens, exclude = balanceHeaderTokens + refHeaderTokens + dateHeaderTokens) ?: continue
                     val signed = parseSignedAmount(rawAmt) ?: continue
                     if (signed == 0.0) continue
-                    val t = (lower["type"] ?: lower["dr_cr"] ?: "").lowercase(Locale.ROOT)
-                    val isCr = when {
-                        t.contains("cr") || t.contains("credit") || t.contains("income") -> true
-                        t.contains("dr") || t.contains("debit") || t.contains("expense") -> false
-                        else -> signed > 0.0
-                    }
-                    kotlin.math.abs(signed) to if (isCr) TransactionType.CREDIT else TransactionType.DEBIT
+                    val resolvedType = inferTransactionType(
+                        rawAmt = rawAmt,
+                        signedAmt = signed,
+                        typeText = typeText,
+                        descAndContext = "$desc $catText ${noteText.orEmpty()}",
+                        datasetHasMixedSigns = hasAnyNegative || hasAnyCrDrSuffix
+                    )
+                    kotlin.math.abs(signed) to resolvedType
                 }
             }
-            val rowBank = SupportedBanks.detectBank(lower["bank"] ?: lower["bankname"] ?: "", bank) ?: bank
-            val refId = (lower["ref"] ?: lower["reference"] ?: lower["utr"] ?: lower["id"])?.ifBlank { null }
-            val bal = parseAmount(lower["balance"] ?: lower["bal"])
-            val merchant = extractMerchantFromNarration(lower["merchant"] ?: desc)
-            val category = TransactionCategorizer.categorize(merchant, desc, type, customRules)
+
+            val accountText = findJsonValue(fields, accountHeaderTokens).orEmpty()
+            val rowBank = SupportedBanks.detectBank(accountText, selectedBank) ?: fallbackBank
+            val accountMask = extractAccountMask(accountText)
+            val modeText = findJsonValue(fields, modeHeaderTokens).orEmpty()
+            val mode = detectMode(if (modeText.isNotBlank()) "$modeText $desc" else desc)
+            val refId = findJsonValue(fields, refHeaderTokens, exclude = dateHeaderTokens)?.ifBlank { null }
+            val bal = parseAmount(findJsonValue(fields, balanceHeaderTokens))
+            val merchant = extractMerchantFromNarration(desc)
+            val category = resolveCategory(
+                importedCategory = catText,
+                merchant = merchant,
+                context = "$desc ${noteText.orEmpty()}",
+                type = type,
+                customRules = customRules
+            )
 
             txns += MoneyTransaction(
                 amount = amount,
                 type = type,
                 merchant = merchant,
                 category = category,
-                paymentMode = detectMode(desc),
+                paymentMode = mode,
                 bankName = rowBank,
-                accountMask = null,
+                accountMask = accountMask,
                 referenceId = refId,
                 balanceAfter = bal?.takeIf { it > 0.0 },
                 timestampMillis = timestamp,
                 rawSms = desc,
                 sender = "$rowBank · JSON",
                 source = TransactionSource.PASTE,
-                dedupKey = buildDedupKey(refId, rawDate, type, amount, desc)
+                dedupKey = buildDedupKey(refId, rawDate, type, amount, desc),
+                note = noteText
             )
         }
-        return ParsedStatementResult(StatementFormat.JSON, bank, objMatches.size, txns)
+        val resolvedBank = resolveStatementBank(txns, fallbackBank, selectedBank)
+        return ParsedStatementResult(StatementFormat.JSON, resolvedBank, objMatches.size, txns)
+    }
+
+    private fun resolveStatementBank(
+        txns: List<MoneyTransaction>,
+        fallbackBank: String,
+        selectedBank: String
+    ): String {
+        if (selectedBank != SupportedBanks.AUTO_DETECT) return selectedBank
+        val banks = txns.mapNotNull { it.bankName?.takeIf { b -> b.isNotBlank() && b != "Bank Statement" } }.distinct()
+        return when {
+            banks.size == 1 -> banks.first()
+            banks.size > 1 -> "Multi-Bank (${banks.size})"
+            else -> fallbackBank
+        }
     }
 
     private data class ColumnMap(
@@ -351,134 +485,636 @@ object BankStatementParser {
         val creditIdx: Int?,
         val amountIdx: Int?,
         val typeIdx: Int?,
+        val modeIdx: Int?,
+        val accountIdx: Int?,
         val refIdx: Int?,
-        val balanceIdx: Int?
+        val balanceIdx: Int?,
+        val categoryIdx: Int?,
+        val noteIdx: Int?
     )
 
     private fun parseTableRows(
         rows: List<List<String>>,
-        bankName: String,
+        fallbackBank: String,
+        selectedBank: String,
         formatLabel: String,
         customRules: Map<String, FlowCategory>
     ): List<MoneyTransaction> {
-        var headerIdx = -1
-        var colMap: ColumnMap? = null
-        val maxScan = minOf(rows.size, 30)
-        for (i in 0 until maxScan) {
-            val detected = detectColumns(rows[i])
-            if (detected != null) {
-                headerIdx = i
-                colMap = detected
-                break
+        val detected = detectColumnsUniversal(rows) ?: return emptyList()
+        val (headerIdx, colMap) = detected
+        val dataStart = headerIdx + 1
+        if (dataStart >= rows.size) return emptyList()
+
+        // Inspect dataset signs once so single-column all-positive ledgers classify expenses as DEBIT
+        val amtCol = colMap.amountIdx
+        val datasetHasMixedSigns = if (amtCol != null && colMap.typeIdx == null) {
+            rows.drop(dataStart).any { cols ->
+                val raw = cols.getOrNull(amtCol)?.trim().orEmpty()
+                if (raw.isEmpty()) return@any false
+                val upper = raw.uppercase(Locale.ROOT)
+                val signed = parseSignedAmount(raw) ?: 0.0
+                signed < 0.0 || upper.endsWith("CR") || upper.endsWith("DR")
             }
+        } else {
+            false
         }
-        if (headerIdx == -1 || colMap == null) return emptyList()
 
         val results = mutableListOf<MoneyTransaction>()
-        for (i in (headerIdx + 1) until rows.size) {
+        for (i in dataStart until rows.size) {
             val cols = rows[i]
             val rawDate = cols.getOrNull(colMap.dateIdx)?.trim().orEmpty()
             val timestamp = parseDate(rawDate) ?: continue
             val rawDesc = cols.getOrNull(colMap.descIdx)?.trim().orEmpty()
             if (rawDesc.length < 2) continue
+            if (isSummaryFooterRow(rawDesc)) continue
 
             val debitVal = colMap.debitIdx?.let { parseAmount(cols.getOrNull(it)) } ?: 0.0
             val creditVal = colMap.creditIdx?.let { parseAmount(cols.getOrNull(it)) } ?: 0.0
-            val amtIdx = colMap.amountIdx
+            val catText = colMap.categoryIdx?.let { cols.getOrNull(it)?.trim().orEmpty() }.orEmpty()
+            val noteText = colMap.noteIdx?.let { cols.getOrNull(it)?.trim()?.ifBlank { null } }
 
             val (amount, type) = when {
                 debitVal > 0.0 && creditVal <= 0.0 -> debitVal to TransactionType.DEBIT
                 creditVal > 0.0 && debitVal <= 0.0 -> creditVal to TransactionType.CREDIT
-                amtIdx != null -> {
-                    val rawAmt = cols.getOrNull(amtIdx)?.trim().orEmpty()
+                amtCol != null -> {
+                    val rawAmt = cols.getOrNull(amtCol)?.trim().orEmpty()
                     val signed = parseSignedAmount(rawAmt) ?: continue
                     if (signed == 0.0) continue
                     val typeText = colMap.typeIdx?.let { cols.getOrNull(it)?.lowercase(Locale.ROOT).orEmpty() }.orEmpty()
-                    val isCr = when {
-                        typeText.contains("cr") || typeText.contains("credit") || typeText.contains("income") -> true
-                        typeText.contains("dr") || typeText.contains("debit") || typeText.contains("expense") -> false
-                        rawAmt.uppercase(Locale.ROOT).endsWith("CR") -> true
-                        rawAmt.uppercase(Locale.ROOT).endsWith("DR") -> false
-                        else -> signed > 0.0
-                    }
-                    kotlin.math.abs(signed) to if (isCr) TransactionType.CREDIT else TransactionType.DEBIT
+                    val resolvedType = inferTransactionType(
+                        rawAmt = rawAmt,
+                        signedAmt = signed,
+                        typeText = typeText,
+                        descAndContext = "$rawDesc $catText ${noteText.orEmpty()}",
+                        datasetHasMixedSigns = datasetHasMixedSigns
+                    )
+                    kotlin.math.abs(signed) to resolvedType
                 }
                 else -> continue
             }
 
+            val accountText = colMap.accountIdx?.let { cols.getOrNull(it)?.trim().orEmpty() }.orEmpty()
+            val rowBank = if (accountText.isNotBlank()) {
+                SupportedBanks.detectBank(accountText, selectedBank) ?: fallbackBank
+            } else {
+                fallbackBank
+            }
+            val accountMask = extractAccountMask(accountText)
+
+            val modeText = colMap.modeIdx?.let { cols.getOrNull(it)?.trim().orEmpty() }.orEmpty()
+            val paymentMode = detectMode(if (modeText.isNotBlank()) "$modeText $rawDesc" else rawDesc)
+
             val refId = colMap.refIdx?.let { cols.getOrNull(it)?.trim()?.ifBlank { null } }
             val balanceAfter = colMap.balanceIdx?.let { parseAmount(cols.getOrNull(it)) }?.takeIf { it > 0.0 }
             val merchant = extractMerchantFromNarration(rawDesc)
-            val category = TransactionCategorizer.categorize(merchant, rawDesc, type, customRules)
+            val category = resolveCategory(
+                importedCategory = catText,
+                merchant = merchant,
+                context = "$rawDesc ${noteText.orEmpty()}",
+                type = type,
+                customRules = customRules
+            )
+
+            val combinedNote = when {
+                !noteText.isNullOrBlank() -> noteText
+                accountText.isNotBlank() && SupportedBanks.detectBank(accountText) == null -> accountText
+                else -> null
+            }
 
             results += MoneyTransaction(
                 amount = amount,
                 type = type,
                 merchant = merchant,
                 category = category,
-                paymentMode = detectMode(rawDesc),
-                bankName = bankName,
-                accountMask = null,
+                paymentMode = paymentMode,
+                bankName = rowBank,
+                accountMask = accountMask,
                 referenceId = refId,
                 balanceAfter = balanceAfter,
                 timestampMillis = timestamp,
                 rawSms = rawDesc,
-                sender = "$bankName · $formatLabel",
+                sender = "$rowBank · $formatLabel",
                 source = TransactionSource.PASTE,
-                dedupKey = buildDedupKey(refId, rawDate, type, amount, rawDesc)
+                dedupKey = buildDedupKey(refId, rawDate, type, amount, rawDesc),
+                note = combinedNote
             )
         }
         return results
     }
 
-    private fun detectColumns(headers: List<String>): ColumnMap? {
-        if (headers.size < 3) return null
-        val norm = headers.map { it.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), " ").trim() }
+    /**
+     * Stage 1: Flexible semantic header detection validated against actual rows below.
+     * Stage 2: Content-based heuristic inference when headers are unrecognized or missing.
+     * Stage 3: Enrich header-matched maps with any unlabeled Mode/Account/Category/Ref columns.
+     */
+    private fun detectColumnsUniversal(rows: List<List<String>>): Pair<Int, ColumnMap>? {
+        val maxScan = minOf(rows.size, 40)
 
-        val dateIdx = norm.indexOfFirst {
-            it == "date" || it.contains("txn date") || it.contains("transaction date") ||
-                it.contains("value date") || it.contains("value dt") || it.contains("posting date")
+        // Stage 1: Header-based detection with row validation
+        for (i in 0 until maxScan) {
+            val row = rows[i]
+            val candidate = detectColumnsByHeaders(row) ?: continue
+            val sampleRows = rows.subList(minOf(i + 1, rows.size), minOf(i + 25, rows.size))
+            if (sampleRows.isEmpty() || countValidSampleRows(sampleRows, candidate) > 0) {
+                val enriched = enrichOptionalColumnsByContent(sampleRows, candidate)
+                return i to enriched
+            }
         }
-        val descIdx = norm.indexOfFirst {
-            it.contains("narration") || it.contains("description") || it.contains("particular") ||
-                it.contains("remarks") || it.contains("merchant") || it.contains("details") ||
-                it.contains("payee")
+
+        // Stage 2: Content-based detection (works even with completely custom or missing headers)
+        val startRow = if (rows.size >= 2 && !rowLooksLikeData(rows[0])) 1 else 0
+        val headerIdx = startRow - 1
+        val sampleRows = rows.subList(startRow, minOf(startRow + 40, rows.size))
+        if (sampleRows.isEmpty()) return null
+        val inferred = inferColumnsByContent(sampleRows, headerRow = if (headerIdx >= 0) rows[headerIdx] else null)
+            ?: return null
+        return headerIdx to inferred
+    }
+
+    private fun countValidSampleRows(sampleRows: List<List<String>>, map: ColumnMap): Int {
+        var valid = 0
+        for (cols in sampleRows) {
+            val dateOk = parseDate(cols.getOrNull(map.dateIdx).orEmpty()) != null
+            val descOk = cols.getOrNull(map.descIdx)?.trim().orEmpty().length >= 2
+            val amtOk = (map.debitIdx?.let { parseAmount(cols.getOrNull(it)) } ?: 0.0) > 0.0 ||
+                (map.creditIdx?.let { parseAmount(cols.getOrNull(it)) } ?: 0.0) > 0.0 ||
+                (map.amountIdx?.let { parseSignedAmount(cols.getOrNull(it).orEmpty()) } ?: 0.0) != 0.0
+            if (dateOk && descOk && amtOk) valid++
         }
-        if (dateIdx == -1 || descIdx == -1) return null
+        return valid
+    }
 
-        val debitIdx = norm.indexOfFirst {
-            it.contains("debit") || it.contains("withdrawal") || it == "dr" || it.contains("paid out") || it.contains("spent")
-        }.takeIf { it >= 0 }
-        val creditIdx = norm.indexOfFirst {
-            it.contains("credit") || it.contains("deposit") || it == "cr" || it.contains("paid in") || it.contains("received")
-        }.takeIf { it >= 0 }
-        val amountIdx = norm.indexOfFirst {
-            it == "amount" || it.contains("txn amount") || it.contains("transaction amount") || it == "inr"
-        }.takeIf { it >= 0 }
-        val typeIdx = norm.indexOfFirst {
-            it == "type" || it.contains("dr cr") || it.contains("cr dr") || it.contains("txn type")
-        }.takeIf { it >= 0 }
-        val refIdx = norm.indexOfFirst {
-            it.contains("ref") || it.contains("utr") || it.contains("chq") || it.contains("cheque")
-        }.takeIf { it >= 0 }
-        val balanceIdx = norm.indexOfFirst {
-            it.contains("balance") || it == "bal"
-        }.takeIf { it >= 0 }
+    private fun rowLooksLikeData(row: List<String>): Boolean {
+        val nonBlank = row.filter { it.isNotBlank() }
+        if (nonBlank.size < 2) return false
+        val hasDate = nonBlank.any { parseDate(it) != null }
+        val hasAmt = nonBlank.any { val v = parseSignedAmount(it); v != null && v != 0.0 && parseDate(it) == null }
+        return hasDate && hasAmt
+    }
 
-        if (debitIdx == null && creditIdx == null && amountIdx == null) return null
-        return ColumnMap(dateIdx, descIdx, debitIdx, creditIdx, amountIdx, typeIdx, refIdx, balanceIdx)
+    private fun detectColumnsByHeaders(headers: List<String>): ColumnMap? {
+        if (headers.count { it.isNotBlank() } < 3) return null
+        val norm = headers.map { normalizeHeader(it) }
+
+        val dateIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = dateHeaderTokens,
+            exactBoost = listOf("date", "txn date", "transaction date", "value date", "value dt", "posting date"),
+            exclude = listOf("update", "export", "generated", "period")
+        )
+        val balanceIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = balanceHeaderTokens,
+            exactBoost = listOf("balance", "closing balance", "available balance", "running balance")
+        )
+        val refIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = refHeaderTokens,
+            exactBoost = listOf("ref", "ref rrn", "rrn", "utr", "chq ref no", "reference", "transaction id", "txn id", "order id"),
+            exclude = listOf("date", "amount", "amt")
+        )
+        val categoryIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = categoryHeaderTokens,
+            exactBoost = listOf("category", "cat", "group", "tag")
+        )
+        val modeIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = modeHeaderTokens,
+            exactBoost = listOf("payment mode", "mode", "method", "payment method", "channel")
+        )
+        val accountIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = accountHeaderTokens,
+            exactBoost = listOf("account", "bank", "bank name", "card", "wallet", "source"),
+            exclude = listOf("date", "amount", "amt", "number of")
+        )
+        val typeIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = typeHeaderTokens,
+            exactBoost = listOf("type", "dr cr", "cr dr", "txn type", "transaction type"),
+            exclude = listOf("account", "payment", "card", "category")
+        )
+        val debitIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = debitHeaderTokens,
+            exactBoost = listOf("debit", "withdrawal", "withdrawal amt", "paid out", "expense", "dr"),
+            exclude = listOf("credit", "date", "card")
+        )
+        val creditIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = creditHeaderTokens,
+            exactBoost = listOf("credit", "deposit", "deposit amt", "paid in", "income", "cr"),
+            exclude = listOf("debit", "date", "card")
+        )
+        val amountExclude = listOf("balance", "bal", "date", "debit", "credit", "withdrawal", "deposit", "ref", "rrn", "utr", "id", "account", "card")
+        val amountIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = amountHeaderTokens,
+            exactBoost = listOf("amount", "amount inr", "txn amount", "transaction amount", "amt", "total", "value"),
+            exclude = amountExclude
+        )?.takeIf { it != debitIdx && it != creditIdx && it != balanceIdx && it != dateIdx }
+
+        val usedNonDesc = setOfNotNull(dateIdx, balanceIdx, refIdx, categoryIdx, modeIdx, accountIdx, typeIdx, debitIdx, creditIdx, amountIdx)
+        val descIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = descHeaderTokens,
+            exactBoost = listOf("merchant payee", "merchant", "payee", "narration", "description", "particulars", "details"),
+            exclude = listOf("date", "amount", "amt", "id", "type", "mode", "method", "category", "bank", "account"),
+            disallow = usedNonDesc
+        ) ?: return null
+
+        val noteIdx = bestHeaderIndex(
+            norm = norm,
+            tokens = noteHeaderTokens,
+            exactBoost = listOf("notes", "note", "comments", "comment"),
+            disallow = usedNonDesc + descIdx
+        )
+
+        if (dateIdx == null || (debitIdx == null && creditIdx == null && amountIdx == null)) {
+            return null
+        }
+
+        // Handle "Dr" / "Cr" exact-word single-letter columns missed by multi-char substring tokens
+        val finalDebit = debitIdx ?: norm.indexOfFirst { it == "dr" || it == "out" }.takeIf { it >= 0 && it != dateIdx && it != descIdx && it != creditIdx }
+        val finalCredit = creditIdx ?: norm.indexOfFirst { it == "cr" || it == "in" }.takeIf { it >= 0 && it != dateIdx && it != descIdx && it != finalDebit }
+
+        return ColumnMap(
+            dateIdx = dateIdx,
+            descIdx = descIdx,
+            debitIdx = finalDebit,
+            creditIdx = finalCredit,
+            amountIdx = amountIdx,
+            typeIdx = typeIdx,
+            modeIdx = modeIdx,
+            accountIdx = accountIdx,
+            refIdx = refIdx,
+            balanceIdx = balanceIdx,
+            categoryIdx = categoryIdx,
+            noteIdx = noteIdx
+        )
+    }
+
+    private fun bestHeaderIndex(
+        norm: List<String>,
+        tokens: List<String>,
+        exactBoost: List<String> = emptyList(),
+        exclude: List<String> = emptyList(),
+        disallow: Set<Int> = emptySet()
+    ): Int? {
+        var bestIdx = -1
+        var bestScore = 0
+        for ((idx, header) in norm.withIndex()) {
+            if (idx in disallow || header.isBlank()) continue
+            val words = header.split(" ").filter { it.isNotBlank() }
+            if (exclude.any { ex -> hasToken(header, words, ex) }) continue
+
+            var score = 0
+            if (exactBoost.contains(header)) score += 100
+            for (token in tokens) {
+                if (hasToken(header, words, token)) {
+                    score = maxOf(score, if (header == token) 90 else 40 + token.length)
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = idx
+            }
+        }
+        return bestIdx.takeIf { it >= 0 }
+    }
+
+    private fun hasToken(header: String, words: List<String>, token: String): Boolean {
+        return when {
+            token.contains(" ") -> header.contains(token)
+            token.length <= 3 -> words.any { it == token }
+            else -> words.any { it == token || it.startsWith(token) } || header.contains(token)
+        }
+    }
+
+    private fun normalizeHeader(raw: String): String =
+        raw.lowercase(Locale.ROOT)
+            .replace("₹", " inr ")
+            .replace("$", " usd ")
+            .replace("€", " eur ")
+            .replace("£", " gbp ")
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+
+    /**
+     * Infers column roles directly from cell value distributions when headers are unknown or absent.
+     */
+    private fun inferColumnsByContent(sampleRows: List<List<String>>, headerRow: List<String>?): ColumnMap? {
+        val maxCols = sampleRows.maxOfOrNull { it.size } ?: 0
+        if (maxCols < 3) return null
+
+        val cols = (0 until maxCols).map { c ->
+            sampleRows.map { it.getOrNull(c)?.trim().orEmpty() }.filter { it.isNotEmpty() }
+        }
+
+        val used = mutableSetOf<Int>()
+
+        // 1. Date column
+        val dateIdx = (0 until maxCols).map { c ->
+            val vals = cols[c]
+            val ratio = if (vals.isEmpty()) 0.0 else vals.count { parseDateStrict(it) != null }.toDouble() / vals.size
+            c to ratio
+        }.filter { it.second >= 0.4 }.maxByOrNull { it.second }?.first ?: return null
+        used += dateIdx
+
+        // 2. Reference / RRN / ID column (long alphanumeric codes with digits)
+        val refIdx = (0 until maxCols).firstOrNull { c ->
+            c !in used && isRefColumn(cols[c])
+        }?.also { used += it }
+
+        // 3. Type column (DR / CR / Debit / Credit / Expense / Income)
+        val typeIdx = (0 until maxCols).firstOrNull { c ->
+            c !in used && isTypeColumn(cols[c])
+        }?.also { used += it }
+
+        // 4. Payment mode column
+        val modeIdx = (0 until maxCols).firstOrNull { c ->
+            c !in used && isModeColumn(cols[c])
+        }?.also { used += it }
+
+        // 5. Account / Bank column
+        val accountIdx = (0 until maxCols).firstOrNull { c ->
+            c !in used && isAccountColumn(cols[c])
+        }?.also { used += it }
+
+        // 6. Numeric columns (candidate Amount / Debit / Credit / Balance)
+        val numericCols = (0 until maxCols).filter { c ->
+            c !in used && isNumericAmountColumn(cols[c])
+        }
+        if (numericCols.isEmpty()) return null
+
+        val balanceIdx = numericCols.firstOrNull { c ->
+            val h = headerRow?.getOrNull(c).orEmpty()
+            normalizeHeader(h).let { it.contains("balance") || it == "bal" }
+        }?.also { used += it }
+
+        val amtCandidates = numericCols.filter { it != balanceIdx }
+        if (amtCandidates.isEmpty()) return null
+
+        var debitIdx: Int? = null
+        var creditIdx: Int? = null
+        var amountIdx: Int? = null
+
+        if (amtCandidates.size >= 2 && areComplementaryDebitCreditColumns(sampleRows, amtCandidates[0], amtCandidates[1])) {
+            debitIdx = amtCandidates[0]
+            creditIdx = amtCandidates[1]
+            used += debitIdx
+            used += creditIdx
+        } else {
+            amountIdx = amtCandidates.first()
+            used += amountIdx
+        }
+
+        // 7. Description / Merchant column (text with highest coverage, diversity & meaningful length)
+        val descIdx = (0 until maxCols).filter { c ->
+            c !in used && cols[c].isNotEmpty()
+        }.map { c ->
+            val vals = cols[c]
+            val coverage = vals.size.toDouble() / sampleRows.size.coerceAtLeast(1)
+            val alphaShare = vals.count { v -> v.any { it.isLetter() } }.toDouble() / vals.size
+            val uniqueRatio = vals.distinct().size.toDouble() / vals.size
+            val avgLen = vals.map { it.length }.average()
+            val score = coverage * 10.0 + alphaShare * 8.0 + uniqueRatio * 8.0 + minOf(avgLen, 35.0) / 10.0
+            c to score
+        }.filter { it.second >= 8.0 }.maxByOrNull { it.second }?.first ?: return null
+        used += descIdx
+
+        val categoryIdx = (0 until maxCols).firstOrNull { c ->
+            c !in used && isCategoryColumn(cols[c])
+        }?.also { used += it }
+
+        val noteIdx = (0 until maxCols).firstOrNull { c ->
+            c !in used && cols[c].any { v -> v.any { it.isLetter() } && v.length >= 3 }
+        }
+
+        return ColumnMap(
+            dateIdx = dateIdx,
+            descIdx = descIdx,
+            debitIdx = debitIdx,
+            creditIdx = creditIdx,
+            amountIdx = amountIdx,
+            typeIdx = typeIdx,
+            modeIdx = modeIdx,
+            accountIdx = accountIdx,
+            refIdx = refIdx,
+            balanceIdx = balanceIdx,
+            categoryIdx = categoryIdx,
+            noteIdx = noteIdx
+        )
+    }
+
+    private fun enrichOptionalColumnsByContent(sampleRows: List<List<String>>, map: ColumnMap): ColumnMap {
+        if (sampleRows.isEmpty()) return map
+        val maxCols = sampleRows.maxOfOrNull { it.size } ?: return map
+        val used = mutableSetOf(map.dateIdx, map.descIdx)
+        map.debitIdx?.let { used += it }
+        map.creditIdx?.let { used += it }
+        map.amountIdx?.let { used += it }
+        map.typeIdx?.let { used += it }
+        map.modeIdx?.let { used += it }
+        map.accountIdx?.let { used += it }
+        map.refIdx?.let { used += it }
+        map.balanceIdx?.let { used += it }
+        map.categoryIdx?.let { used += it }
+        map.noteIdx?.let { used += it }
+
+        var modeIdx = map.modeIdx
+        var accountIdx = map.accountIdx
+        var refIdx = map.refIdx
+        var typeIdx = map.typeIdx
+        var categoryIdx = map.categoryIdx
+
+        for (c in 0 until maxCols) {
+            if (c in used) continue
+            val vals = sampleRows.map { it.getOrNull(c)?.trim().orEmpty() }.filter { it.isNotEmpty() }
+            if (vals.isEmpty()) continue
+            when {
+                typeIdx == null && isTypeColumn(vals) -> { typeIdx = c; used += c }
+                modeIdx == null && isModeColumn(vals) -> { modeIdx = c; used += c }
+                accountIdx == null && isAccountColumn(vals) -> { accountIdx = c; used += c }
+                refIdx == null && isRefColumn(vals) -> { refIdx = c; used += c }
+                categoryIdx == null && isCategoryColumn(vals) -> { categoryIdx = c; used += c }
+            }
+        }
+        return map.copy(typeIdx = typeIdx, modeIdx = modeIdx, accountIdx = accountIdx, refIdx = refIdx, categoryIdx = categoryIdx)
+    }
+
+    private fun isRefColumn(vals: List<String>): Boolean {
+        if (vals.isEmpty()) return false
+        val matches = vals.count { v ->
+            !v.contains(' ') && v.length in 6..36 && v.any { it.isDigit() } &&
+                v.all { it.isLetterOrDigit() || it == '-' || it == '_' || it == '/' } &&
+                parseDateStrict(v) == null &&
+                (v.count { it.isDigit() } >= 4 && !v.contains('.'))
+        }
+        return matches.toDouble() / vals.size >= 0.5
+    }
+
+    private fun isTypeColumn(vals: List<String>): Boolean {
+        if (vals.isEmpty() || vals.distinct().size > 8) return false
+        val valid = setOf("dr", "cr", "d", "c", "debit", "credit", "expense", "income", "withdrawal", "deposit", "paid", "received", "out", "in")
+        val matches = vals.count { v -> valid.contains(v.lowercase(Locale.ROOT).trim('.')) }
+        return matches.toDouble() / vals.size >= 0.7
+    }
+
+    private fun isModeColumn(vals: List<String>): Boolean {
+        if (vals.isEmpty() || vals.distinct().size > 12) return false
+        val tokens = listOf("upi", "card", "online", "billdesk", "neft", "imps", "rtgs", "atm", "cash", "wallet", "net banking", "netbanking", "pos", "paytm", "gpay", "phonepe")
+        val matches = vals.count { v -> val l = v.lowercase(Locale.ROOT); tokens.any { l.contains(it) } }
+        return matches.toDouble() / vals.size >= 0.5
+    }
+
+    private fun isAccountColumn(vals: List<String>): Boolean {
+        if (vals.isEmpty() || vals.distinct().size > 16) return false
+        val matches = vals.count { v ->
+            SupportedBanks.detectBank(v) != null ||
+                v.contains("••") || v.contains("**") ||
+                Regex("\\b(xx|a/c|acct|account|receipt|card|wallet)\\b", RegexOption.IGNORE_CASE).containsMatchIn(v)
+        }
+        return matches.toDouble() / vals.size >= 0.4
+    }
+
+    private fun isCategoryColumn(vals: List<String>): Boolean {
+        if (vals.size < 3) return false
+        val uniq = vals.distinct().size
+        val alphaShare = vals.count { v -> v.any { it.isLetter() } }.toDouble() / vals.size
+        return alphaShare >= 0.8 && uniq in 2..minOf(20, (vals.size * 0.75).toInt().coerceAtLeast(2))
+    }
+
+    private fun isNumericAmountColumn(vals: List<String>): Boolean {
+        if (vals.isEmpty()) return false
+        val matches = vals.count { v ->
+            if (parseDateStrict(v) != null) return@count false
+            val cleanedDigits = v.replace(Regex("[^0-9]"), "")
+            // Exclude long reference numbers / RRNs (10+ digits with no decimal or currency sign)
+            val hasCurrencyOrDecimal = v.contains('.') || v.contains(',') || v.contains('₹') ||
+                v.contains('$') || v.contains('€') || v.contains('£') ||
+                v.lowercase(Locale.ROOT).contains("inr") || v.lowercase(Locale.ROOT).contains("rs")
+            if (cleanedDigits.length >= 10 && !hasCurrencyOrDecimal) return@count false
+            parseSignedAmount(v) != null
+        }
+        return matches.toDouble() / vals.size >= 0.4
+    }
+
+    private fun areComplementaryDebitCreditColumns(rows: List<List<String>>, colA: Int, colB: Int): Boolean {
+        var either = 0
+        var bothPositive = 0
+        for (row in rows) {
+            val a = parseAmount(row.getOrNull(colA)) ?: 0.0
+            val b = parseAmount(row.getOrNull(colB)) ?: 0.0
+            if (a > 0.0 || b > 0.0) either++
+            if (a > 0.0 && b > 0.0) bothPositive++
+        }
+        return either > 0 && bothPositive.toDouble() / either < 0.25
+    }
+
+    private fun isSummaryFooterRow(desc: String): Boolean {
+        val lower = desc.lowercase(Locale.ROOT).trim()
+        return lower == "total" || lower == "grand total" || lower == "sub total" ||
+            lower == "subtotal" || lower.startsWith("total ") || lower.startsWith("closing balance") ||
+            lower.startsWith("opening balance")
+    }
+
+    private fun inferTransactionType(
+        rawAmt: String,
+        signedAmt: Double,
+        typeText: String,
+        descAndContext: String,
+        datasetHasMixedSigns: Boolean
+    ): TransactionType {
+        val upperAmt = rawAmt.trim().uppercase(Locale.ROOT)
+        return when {
+            typeText.contains("cr") || typeText.contains("credit") || typeText.contains("income") ||
+                typeText.contains("deposit") || typeText == "in" || typeText == "c" -> TransactionType.CREDIT
+            typeText.contains("dr") || typeText.contains("debit") || typeText.contains("expense") ||
+                typeText.contains("withdrawal") || typeText == "out" || typeText == "d" -> TransactionType.DEBIT
+            upperAmt.endsWith("CR") -> TransactionType.CREDIT
+            upperAmt.endsWith("DR") -> TransactionType.DEBIT
+            signedAmt < 0.0 -> TransactionType.DEBIT
+            datasetHasMixedSigns -> TransactionType.CREDIT
+            else -> {
+                val lower = descAndContext.lowercase(Locale.ROOT)
+                if (incomeKeywords.any { lower.contains(it) }) TransactionType.CREDIT else TransactionType.DEBIT
+            }
+        }
+    }
+
+    private fun resolveCategory(
+        importedCategory: String,
+        merchant: String,
+        context: String,
+        type: TransactionType,
+        customRules: Map<String, FlowCategory>
+    ): FlowCategory {
+        // User-learned merchant rules always take highest priority
+        val key = TransactionCategorizer.normalizeMerchantKey(merchant)
+        if (key.isNotBlank()) {
+            customRules[key]?.let { return it }
+            customRules.entries.firstOrNull { (ruleKey, _) ->
+                ruleKey.length >= 3 && key.contains(ruleKey)
+            }?.let { return it.value }
+        }
+        val mapped = mapImportedCategory(importedCategory)
+        if (mapped != null) return mapped
+        return TransactionCategorizer.categorize(merchant, context, type, customRules)
+    }
+
+    private fun mapImportedCategory(raw: String): FlowCategory? {
+        val l = raw.lowercase(Locale.ROOT).trim()
+        if (l.isBlank() || l.contains("uncategorized") || l.contains("unsplit") || l == "other" || l == "misc") {
+            return null
+        }
+        return when {
+            l.contains("refund") || l.contains("cashback") || l.contains("reversal") || l.contains("reward") -> FlowCategory.REFUND
+            l.contains("salary") || l.contains("payroll") || l.contains("income") || l.contains("wage") || l.contains("stipend") || l.contains("bonus") -> FlowCategory.SALARY
+            l.contains("invest") || l.contains("sip") || l.contains("mutual") || l.contains("stock") || l.contains("equity") -> FlowCategory.INVESTMENTS
+            l.contains("grocer") || l.contains("mart") || l.contains("supermarket") || l.contains("vegetable") -> FlowCategory.GROCERIES
+            l.contains("dining") || l.contains("food") || l.contains("restaurant") || l.contains("delivery") || l.contains("cafe") || l.contains("meal") -> FlowCategory.FOOD
+            l.contains("transport") || l.contains("fuel") || l.contains("petrol") || l.contains("travel") || l.contains("commute") || l.contains("cab") || l.contains("fastag") || l.contains("toll") -> FlowCategory.TRANSPORT
+            l.contains("shop") || l.contains("household") || l.contains("retail") || l.contains("apparel") || l.contains("fashion") || l.contains("cloth") -> FlowCategory.SHOPPING
+            l.contains("utilit") || l.contains("telecom") || l.contains("bill") || l.contains("insurance") || l.contains("lic") || l.contains("electric") || l.contains("water") || l.contains("gas") || l.contains("mobile") || l.contains("broadband") || l.contains("recharge") || l.contains("emi") || l.contains("loan") -> FlowCategory.BILLS
+            l.contains("entertain") || l.contains("subscription") || l.contains("movie") || l.contains("media") || l.contains("music") || l.contains("ott") || l.contains("gaming") -> FlowCategory.ENTERTAINMENT
+            l.contains("health") || l.contains("pharmac") || l.contains("medical") || l.contains("medicine") || l.contains("hospital") || l.contains("clinic") || l.contains("doctor") || l.contains("gym") || l.contains("fitness") -> FlowCategory.HEALTH
+            l.contains("rent") || l.contains("housing") || l.contains("lease") || l.contains("maintenance") -> FlowCategory.RENT
+            l.contains("transfer") || l.contains("p2p") -> FlowCategory.TRANSFERS
+            else -> null
+        }
+    }
+
+    private fun extractAccountMask(raw: String): String? {
+        if (raw.isBlank()) return null
+        val m = Regex("(?:••|\\*{2,}|x{2,}|X{2,})\\s*(\\d{2,4})").find(raw)
+        return m?.let { "••${it.groupValues[1]}" }
+    }
+
+    private fun findJsonValue(
+        fields: Map<String, String>,
+        tokens: List<String>,
+        exclude: List<String> = emptyList()
+    ): String? {
+        val normEntries = fields.entries.map { (k, v) -> normalizeHeader(k) to v }
+        for ((nk, v) in normEntries) {
+            val words = nk.split(" ").filter { it.isNotBlank() }
+            if (exclude.any { hasToken(nk, words, it) }) continue
+            if (tokens.any { hasToken(nk, words, it) }) return v
+        }
+        return null
     }
 
     private fun parseSharedStrings(stream: InputStream): List<String> {
         val doc = newSafeDocumentBuilder().parse(stream)
-        val siNodes = doc.getElementsByTagName("si")
-        val list = ArrayList<String>(siNodes.length)
-        for (i in 0 until siNodes.length) {
-            val node = siNodes.item(i) as? Element ?: continue
-            val tNodes = node.getElementsByTagName("t")
+        val siNodes = elementsByLocalName(doc.documentElement, "si")
+        val list = ArrayList<String>(siNodes.size)
+        for (node in siNodes) {
+            val tNodes = elementsByLocalName(node, "t")
             val sb = StringBuilder()
-            for (j in 0 until tNodes.length) {
-                sb.append(tNodes.item(j).textContent.orEmpty())
+            for (t in tNodes) {
+                sb.append(t.textContent.orEmpty())
             }
             list += sb.toString()
         }
@@ -487,36 +1123,68 @@ object BankStatementParser {
 
     private fun parseWorksheetRows(stream: InputStream, sharedStrings: List<String>): List<List<String>> {
         val doc = newSafeDocumentBuilder().parse(stream)
-        val rowNodes = doc.getElementsByTagName("row")
-        val result = ArrayList<List<String>>(rowNodes.length)
-        for (i in 0 until rowNodes.length) {
-            val rowEl = rowNodes.item(i) as? Element ?: continue
-            val cells = rowEl.getElementsByTagName("c")
+        val rowNodes = elementsByLocalName(doc.documentElement, "row")
+        val result = ArrayList<List<String>>()
+        for (rowEl in rowNodes) {
+            val cells = elementsByLocalName(rowEl, "c")
             val rowMap = sortedMapOf<Int, String>()
             var maxCol = -1
-            for (j in 0 until cells.length) {
-                val cell = cells.item(j) as? Element ?: continue
+            for (cell in cells) {
                 val ref = cell.getAttribute("r")
                 val colIdx = columnRefToIndex(ref).takeIf { it >= 0 } ?: (maxCol + 1)
-                if (colIdx > maxCol) maxCol = colIdx
                 val type = cell.getAttribute("t")
-                val rawVal = cell.getElementsByTagName("v").item(0)?.textContent.orEmpty()
+                val rawVal = firstChildByLocalName(cell, "v")?.textContent.orEmpty()
                 val text = when (type) {
                     "s" -> rawVal.toIntOrNull()?.let { sharedStrings.getOrNull(it) }.orEmpty()
                     "inlineStr" -> {
-                        val isNode = cell.getElementsByTagName("is").item(0)
+                        val isNode = firstChildByLocalName(cell, "is")
                         extractText(isNode)
                     }
-                    "str" -> rawVal
+                    "str", "d" -> rawVal
                     else -> rawVal
                 }.trim()
-                rowMap[colIdx] = text
+                if (text.isNotEmpty()) {
+                    rowMap[colIdx] = text
+                    if (colIdx > maxCol) maxCol = colIdx
+                }
             }
             if (maxCol >= 0) {
                 result += (0..maxCol).map { rowMap[it].orEmpty() }
             }
         }
         return result
+    }
+
+    private fun elementsByLocalName(parent: Element?, localName: String): List<Element> {
+        if (parent == null) return emptyList()
+        val out = mutableListOf<Element>()
+        fun walk(list: NodeList) {
+            for (i in 0 until list.length) {
+                val n = list.item(i)
+                if (n is Element) {
+                    val name = n.localName ?: n.tagName.substringAfter(':')
+                    if (name == localName) {
+                        out += n
+                    } else if (n.hasChildNodes()) {
+                        walk(n.childNodes)
+                    }
+                }
+            }
+        }
+        walk(parent.childNodes)
+        return out
+    }
+
+    private fun firstChildByLocalName(parent: Element, localName: String): Element? {
+        val children = parent.childNodes
+        for (i in 0 until children.length) {
+            val n = children.item(i)
+            if (n is Element) {
+                val name = n.localName ?: n.tagName.substringAfter(':')
+                if (name == localName) return n
+            }
+        }
+        return null
     }
 
     private fun extractText(node: Node?): String = node?.textContent.orEmpty()
@@ -611,7 +1279,7 @@ object BankStatementParser {
         if (dashParts.size >= 2 && dashParts[0].equals("UPI", ignoreCase = true)) {
             if (dashParts[1].any { it.isLetter() }) return prettyTitle(dashParts[1])
         }
-        return prettyTitle(clean.take(36))
+        return prettyTitle(clean.take(40))
     }
 
     private fun prettyTitle(raw: String): String {
@@ -623,52 +1291,75 @@ object BankStatementParser {
                 if (w.length <= 3 && w.all { it.isUpperCase() }) w
                 else w.lowercase(Locale.ROOT).replaceFirstChar { it.titlecase(Locale.ROOT) }
             }
-            .take(36)
+            .take(40)
     }
 
     private fun detectMode(desc: String): PaymentMode {
         val lower = desc.lowercase(Locale.ROOT)
         return when {
-            lower.contains("upi") || lower.contains("@ok") || lower.contains("@ybl") || lower.contains("@ibl") -> PaymentMode.UPI
+            lower.contains("upi") || lower.contains("@ok") || lower.contains("@ybl") || lower.contains("@ibl") || lower.contains("gpay") || lower.contains("phonepe") -> PaymentMode.UPI
             lower.contains("atm") || lower.contains("cash wdl") -> PaymentMode.ATM
             lower.contains("pos ") || lower.contains("debit card") -> PaymentMode.DEBIT_CARD
             lower.contains("credit card") || lower.contains("cc ") -> PaymentMode.CREDIT_CARD
-            lower.contains("neft") || lower.contains("imps") || lower.contains("rtgs") -> PaymentMode.BANK_TRANSFER
+            lower.contains("cash") -> PaymentMode.CASH
+            lower.contains("neft") || lower.contains("imps") || lower.contains("rtgs") || lower.contains("online") || lower.contains("net banking") || lower.contains("netbanking") || lower.contains("billdesk") -> PaymentMode.NET_BANKING
             lower.contains("paytm") || lower.contains("wallet") -> PaymentMode.WALLET
             else -> PaymentMode.BANK_TRANSFER
         }
     }
 
+    private fun parseDateStrict(raw: String): Long? {
+        if (raw.isBlank()) return null
+        val serial = raw.toDoubleOrNull()
+        if (serial != null && serial in 35000.0..65000.0) {
+            return excelSerialToMillis(serial)
+        }
+        if (raw.none { it == '-' || it == '/' || it == '.' || it == ' ' } && raw.length != 8) {
+            return null
+        }
+        return parseDate(raw)
+    }
+
     private fun parseDate(raw: String): Long? {
         if (raw.isBlank()) return null
-        // Support Excel serial dates (e.g., 46017 or 46017.5 -> 2025/2026)
         val serial = raw.toDoubleOrNull()
         if (serial != null && serial in 20000.0..80000.0) {
-            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-                set(1899, Calendar.DECEMBER, 30, 0, 0, 0)
-                set(Calendar.MILLISECOND, 0)
-                add(Calendar.DAY_OF_YEAR, serial.toInt())
-            }
-            return cal.timeInMillis
+            return excelSerialToMillis(serial)
         }
-        val candidate = raw.substringBefore(" ").trim().ifBlank { raw }
+        val isoTrimmed = raw.substringBefore('T').substringBefore(' ').trim().ifBlank { raw }
         for (pattern in dateFormats) {
             val sdf = SimpleDateFormat(pattern, Locale.ENGLISH).apply { isLenient = false }
-            val parsed = runCatching { sdf.parse(candidate) }.getOrNull()
+            val parsed = runCatching { sdf.parse(isoTrimmed) }.getOrNull()
                 ?: runCatching { sdf.parse(raw) }.getOrNull()
             if (parsed != null) return parsed.time
         }
         return null
     }
 
+    private fun excelSerialToMillis(serial: Double): Long {
+        val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+            set(1899, Calendar.DECEMBER, 30, 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.DAY_OF_YEAR, serial.toInt())
+        }
+        return cal.timeInMillis
+    }
+
     private fun parseAmount(raw: String?): Double? {
         if (raw.isNullOrBlank()) return null
-        return raw.replace(Regex("[^0-9.]"), "").toDoubleOrNull()
+        val cleaned = raw
+            .replace(",", "")
+            .replace(" ", "")
+            .replace(Regex("[^0-9.]"), "")
+        if (cleaned.isBlank() || cleaned.count { it == '.' } > 1) return null
+        return cleaned.toDoubleOrNull()
     }
 
     private fun parseSignedAmount(raw: String): Double? {
         val trimmed = raw.trim()
-        val isNeg = trimmed.contains("-") || (trimmed.startsWith("(") && trimmed.endsWith(")"))
+        if (trimmed.isBlank()) return null
+        val isNeg = trimmed.contains("-") || trimmed.contains("−") || trimmed.contains("–") ||
+            (trimmed.startsWith("(") && trimmed.endsWith(")"))
         val value = parseAmount(trimmed) ?: return null
         return if (isNeg) -value else value
     }

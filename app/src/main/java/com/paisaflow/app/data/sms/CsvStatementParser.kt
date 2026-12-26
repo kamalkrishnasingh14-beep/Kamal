@@ -43,38 +43,12 @@ object CsvStatementParser {
         csvContent: String,
         customRules: Map<String, FlowCategory> = emptyMap()
     ): List<MoneyTransaction> {
-        val lines = csvContent
-            .replace("\uFEFF", "")
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-        if (lines.size < 2) return emptyList()
-
-        // Find the header row within the first 25 lines (Indian bank CSVs often have account banners above headers)
-        var headerLineIndex = -1
-        var columnMap: ColumnMap? = null
-        val maxScan = minOf(lines.size, 25)
-        for (i in 0 until maxScan) {
-            val cols = splitCsvLine(lines[i])
-            val detected = detectColumns(cols)
-            if (detected != null) {
-                headerLineIndex = i
-                columnMap = detected
-                break
-            }
-        }
-        if (headerLineIndex == -1 || columnMap == null) return emptyList()
-
-        val results = mutableListOf<MoneyTransaction>()
-        for (i in (headerLineIndex + 1) until lines.size) {
-            val cols = splitCsvLine(lines[i])
-            val txn = parseRow(cols, columnMap, customRules)
-            if (txn != null) {
-                results += txn
-            }
-        }
-        return results
+        if (csvContent.isBlank()) return emptyList()
+        return BankStatementParser.parseDelimitedText(
+            content = csvContent,
+            format = StatementFormat.CSV,
+            customRules = customRules
+        ).transactions
     }
 
     private fun detectColumns(headers: List<String>): ColumnMap? {
