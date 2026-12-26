@@ -7,10 +7,13 @@ import com.paisaflow.app.data.model.FlowCategory
 import com.paisaflow.app.data.model.MerchantRule
 import com.paisaflow.app.data.model.MoneyTransaction
 import com.paisaflow.app.data.model.SmsScanSummary
+import com.paisaflow.app.data.model.StatementImportRecord
 import com.paisaflow.app.data.model.TransactionSource
+import com.paisaflow.app.data.sms.BankStatementParser
 import com.paisaflow.app.data.sms.CsvStatementParser
 import com.paisaflow.app.data.sms.SmsInboxReader
 import com.paisaflow.app.data.sms.SmsTransactionParser
+import com.paisaflow.app.data.sms.SupportedBanks
 import com.paisaflow.app.data.sms.TransactionCategorizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +32,9 @@ class PaisaFlowRepository(context: Context) {
 
     private val _rules = MutableStateFlow<List<MerchantRule>>(emptyList())
     val rules: StateFlow<List<MerchantRule>> = _rules.asStateFlow()
+
+    private val _statementImports = MutableStateFlow<List<StatementImportRecord>>(emptyList())
+    val statementImports: StateFlow<List<StatementImportRecord>> = _statementImports.asStateFlow()
 
     private val _lastScanSummary = MutableStateFlow<SmsScanSummary?>(loadLastScanSummary())
     val lastScanSummary: StateFlow<SmsScanSummary?> = _lastScanSummary.asStateFlow()
@@ -55,6 +61,7 @@ class PaisaFlowRepository(context: Context) {
     fun refreshFromDb() {
         _transactions.value = db.getAllTransactions()
         _rules.value = db.getAllRules()
+        _statementImports.value = db.getAllStatementImports()
     }
 
     private fun ruleMap(): Map<String, FlowCategory> =
@@ -83,11 +90,7 @@ class PaisaFlowRepository(context: Context) {
                 continue
             }
             parsedCount++
-            if (db.insertTransactionIfNew(txn)) {
-                addedCount++
-            } else {
-                duplicateCount++
-            }
+            if (db.insertTransactionIfNew(txn)) addedCount++ else duplicateCount++
         }
 
         val summary = SmsScanSummary(
@@ -104,32 +107,65 @@ class PaisaFlowRepository(context: Context) {
         summary
     }
 
-    suspend fun importCsvStatement(csvContent: String): SmsScanSummary = withContext(Dispatchers.IO) {
+    /**
+     * Imports CSV, Excel (.xlsx), TSV/TXT, OFX/QFX, or JSON bank statements across multiple banks,
+     * auto-detects the bank & format, deduplicates entries, auto-categorizes, and logs history.
+     */
+    suspend fun importStatementBytes(
+        bytes: ByteArray,
+        fileName: String,
+        selectedBank: String = SupportedBanks.AUTO_DETECT
+    ): Pair<StatementImportRecord, SmsScanSummary> = withContext(Dispatchers.IO) {
         val activeRules = db.getAllRules().associate { it.merchantKey to it.category }
-        val parsed = CsvStatementParser.parseCsv(csvContent, activeRules)
+        val result = BankStatementParser.parseBytes(
+            bytes = bytes,
+            fileName = fileName,
+            selectedBank = selectedBank,
+            customRules = activeRules
+        )
+
         var addedCount = 0
         var duplicateCount = 0
+        for (txn in result.transactions) {
+            if (db.insertTransactionIfNew(txn)) addedCount++ else duplicateCount++
+        }
 
-        for (txn in parsed) {
-            if (db.insertTransactionIfNew(txn)) {
-                addedCount++
-            } else {
-                duplicateCount++
-            }
+        val record = StatementImportRecord(
+            fileName = fileName.ifBlank { "Statement.${result.format.label.lowercase()}" },
+            bankName = result.detectedBank,
+            formatLabel = result.format.label,
+            rowsRead = result.totalRows,
+            addedCount = addedCount,
+            duplicatesSkipped = duplicateCount
+        )
+        if (result.transactions.isNotEmpty()) {
+            db.insertStatementImport(record)
         }
 
         val summary = SmsScanSummary(
-            totalMessagesRead = csvContent.lineSequence().count { it.isNotBlank() },
-            transactionsParsed = parsed.size,
+            totalMessagesRead = result.totalRows,
+            transactionsParsed = result.transactions.size,
             newlyAdded = addedCount,
             duplicatesSkipped = duplicateCount,
-            ignoredNonFinancial = (csvContent.lineSequence().count { it.isNotBlank() } - parsed.size).coerceAtLeast(0),
+            ignoredNonFinancial = (result.totalRows - result.transactions.size).coerceAtLeast(0),
             scannedAtMillis = System.currentTimeMillis()
         )
         saveLastScanSummary(summary)
         _lastScanSummary.value = summary
         refreshFromDb()
-        summary
+        record to summary
+    }
+
+    suspend fun importCsvStatement(
+        csvContent: String,
+        selectedBank: String = SupportedBanks.AUTO_DETECT
+    ): SmsScanSummary {
+        val (_, summary) = importStatementBytes(
+            bytes = csvContent.toByteArray(Charsets.UTF_8),
+            fileName = "Pasted Statement.txt",
+            selectedBank = selectedBank
+        )
+        return summary
     }
 
     fun ingestIncomingSms(
@@ -148,24 +184,28 @@ class PaisaFlowRepository(context: Context) {
         ) ?: return false
 
         val inserted = db.insertTransactionIfNew(txn)
-        if (inserted) {
-            refreshFromDb()
-        }
+        if (inserted) refreshFromDb()
         return inserted
     }
 
-    fun parsePreview(sender: String, body: String): MoneyTransaction? {
-        return SmsTransactionParser.parse(
+    fun parsePreview(sender: String, body: String): MoneyTransaction? =
+        SmsTransactionParser.parse(
             sender = sender,
             body = body,
             timestampMillis = System.currentTimeMillis(),
             source = TransactionSource.PASTE,
             customRules = ruleMap()
         )
-    }
 
     fun previewCsv(csvContent: String): List<MoneyTransaction> {
-        return CsvStatementParser.parseCsv(csvContent, ruleMap())
+        val multi = runCatching {
+            BankStatementParser.parseBytes(
+                bytes = csvContent.toByteArray(Charsets.UTF_8),
+                fileName = "pasted.txt",
+                customRules = ruleMap()
+            ).transactions
+        }.getOrDefault(emptyList())
+        return multi.ifEmpty { CsvStatementParser.parseCsv(csvContent, ruleMap()) }
     }
 
     suspend fun addTransaction(txn: MoneyTransaction): Boolean = withContext(Dispatchers.IO) {
@@ -190,7 +230,6 @@ class PaisaFlowRepository(context: Context) {
                         category = newCategory
                     )
                 )
-                // Re-categorize matching existing transactions for immediate consistency
                 for (existing in db.getAllTransactions()) {
                     if (existing.id != txn.id &&
                         TransactionCategorizer.normalizeMerchantKey(existing.merchant) == key
@@ -220,11 +259,6 @@ class PaisaFlowRepository(context: Context) {
 
     suspend fun deleteRule(merchantKey: String) = withContext(Dispatchers.IO) {
         db.deleteRule(merchantKey)
-        refreshFromDb()
-    }
-
-    suspend fun clearAllTransactions() = withContext(Dispatchers.IO) {
-        db.clearAllTransactions()
         refreshFromDb()
     }
 

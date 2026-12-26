@@ -3,21 +3,28 @@ package com.paisaflow.app.ui.state
 import android.app.Application
 import android.content.ContentResolver
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.paisaflow.app.PaisaFlowApp
+import com.paisaflow.app.data.ai.PaisaFlowAssistant
+import com.paisaflow.app.data.model.AssistantChatMessage
 import com.paisaflow.app.data.model.CategoryBreakdown
 import com.paisaflow.app.data.model.FlowCategory
 import com.paisaflow.app.data.model.MerchantRule
 import com.paisaflow.app.data.model.MoneyTransaction
 import com.paisaflow.app.data.model.MonthlyFlowSummary
 import com.paisaflow.app.data.model.SmsScanSummary
+import com.paisaflow.app.data.model.StatementImportRecord
 import com.paisaflow.app.data.model.TransactionSource
 import com.paisaflow.app.data.model.TransactionType
+import com.paisaflow.app.data.sms.SupportedBanks
+import com.paisaflow.app.ui.util.Formatters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -46,6 +53,7 @@ data class PaisaFlowUiState(
         incomeByCategory = emptyList()
     ),
     val rules: List<MerchantRule> = emptyList(),
+    val statementImports: List<StatementImportRecord> = emptyList(),
     val statusMessage: String? = null,
     val statusMessageId: Long = 0L
 )
@@ -62,30 +70,40 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     private val _isScanning = MutableStateFlow(false)
     private val _statusEvent = MutableStateFlow<Pair<Long, String>?>(null)
     private var statusSeq = 0L
+
     private val _pendingSharedText = MutableStateFlow<String?>(null)
-    val pendingSharedText: StateFlow<String?> = _pendingSharedText
+    val pendingSharedText: StateFlow<String?> = _pendingSharedText.asStateFlow()
+
+    private val _selectedBank = MutableStateFlow(SupportedBanks.AUTO_DETECT)
+    val selectedBank: StateFlow<String> = _selectedBank.asStateFlow()
+
+    private val _touchToSpeakEnabled = MutableStateFlow(false)
+    val touchToSpeakEnabled: StateFlow<Boolean> = _touchToSpeakEnabled.asStateFlow()
+
+    private val _chatMessages = MutableStateFlow(
+        listOf(
+            AssistantChatMessage(
+                text = "Hi! I'm your PaisaFlow AI Assistant. Ask me about your spending, banks, categories, or tap the mic and say \"add expense 250 Swiggy\".",
+                isUser = false
+            )
+        )
+    )
+    val chatMessages: StateFlow<List<AssistantChatMessage>> = _chatMessages.asStateFlow()
 
     private val _selectedCategoryFilter = MutableStateFlow<FlowCategory?>(null)
-    val selectedCategoryFilter: StateFlow<FlowCategory?> = _selectedCategoryFilter
+    val selectedCategoryFilter: StateFlow<FlowCategory?> = _selectedCategoryFilter.asStateFlow()
 
     private val _selectedTypeFilter = MutableStateFlow<TransactionType?>(null)
-    val selectedTypeFilter: StateFlow<TransactionType?> = _selectedTypeFilter
+    val selectedTypeFilter: StateFlow<TransactionType?> = _selectedTypeFilter.asStateFlow()
 
     val uiState: StateFlow<PaisaFlowUiState> = combine(
-        repo.transactions,
-        repo.rules,
+        combine(repo.transactions, repo.rules, repo.statementImports) { t, r, s -> Triple(t, r, s) },
         repo.lastScanSummary,
         repo.autoCaptureEnabled,
-        combine(
-            _selectedTab,
-            _selectedMonthYear,
-            _hasPermission,
-            _isScanning,
-            _statusEvent
-        ) { tab, my, perm, scanning, event ->
+        combine(_selectedTab, _selectedMonthYear, _hasPermission, _isScanning, _statusEvent) { tab, my, perm, scanning, event ->
             InternalFlags(tab, my.first, my.second, perm, scanning, event?.second, event?.first ?: 0L)
         }
-    ) { allTxns, rules, lastScan, autoCapture, flags ->
+    ) { (allTxns, rules, imports), lastScan, autoCapture, flags ->
         val monthTxns = allTxns.filter { txn ->
             val cal = Calendar.getInstance().apply { timeInMillis = txn.timestampMillis }
             cal.get(Calendar.YEAR) == flags.year && cal.get(Calendar.MONTH) == flags.month
@@ -104,6 +122,7 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             monthTransactions = monthTxns,
             monthlySummary = summary,
             rules = rules,
+            statementImports = imports,
             statusMessage = flags.statusMessage,
             statusMessageId = flags.statusMessageId
         )
@@ -120,6 +139,51 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     private fun emitStatus(message: String) {
         statusSeq += 1L
         _statusEvent.value = statusSeq to message
+    }
+
+    fun selectBank(bank: String) {
+        _selectedBank.value = bank
+    }
+
+    fun setTouchToSpeak(enabled: Boolean) {
+        _touchToSpeakEnabled.value = enabled
+        emitStatus(
+            if (enabled) "Touch-to-Speak ON — tap any card, balance, or reply to listen."
+            else "Touch-to-Speak turned OFF."
+        )
+    }
+
+    fun sendAssistantMessage(query: String, onSpeakReply: ((String) -> Unit)? = null) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+
+        val userMsg = AssistantChatMessage(text = trimmed, isUser = true)
+        val current = uiState.value
+        val monthLabel = Formatters.formatMonthLabel(current.selectedYear, current.selectedMonth)
+        val reply = PaisaFlowAssistant.respond(
+            query = trimmed,
+            allTransactions = current.transactions,
+            monthTransactions = current.monthTransactions,
+            selectedMonthLabel = monthLabel
+        )
+        val botMsg = AssistantChatMessage(text = reply.text, isUser = false)
+        _chatMessages.value = _chatMessages.value + userMsg + botMsg
+
+        if (reply.createdTransaction != null) {
+            viewModelScope.launch {
+                repo.addTransaction(reply.createdTransaction)
+            }
+        }
+        onSpeakReply?.invoke(reply.text)
+    }
+
+    fun clearChat() {
+        _chatMessages.value = listOf(
+            AssistantChatMessage(
+                text = "Chat cleared. Ask anything about your money flow, categories, or banks!",
+                isUser = false
+            )
+        )
     }
 
     fun refreshPermissionState() {
@@ -207,15 +271,27 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun importCsvFromUri(contentResolver: ContentResolver, uri: Uri) {
+    fun importStatementFromUri(contentResolver: ContentResolver, uri: Uri) {
         if (_isScanning.value) return
         viewModelScope.launch {
             _isScanning.value = true
             try {
+                val bankChoice = _selectedBank.value
                 val readResult = withContext(Dispatchers.IO) {
-                    val maxBytes = 5 * 1024 * 1024 // 5 MB safety cap
+                    val fileName = resolveDisplayName(contentResolver, uri) ?: uri.lastPathSegment ?: "statement"
+                    if (fileName.lowercase().endsWith(".xls")) {
+                        return@withContext Result.failure<Pair<String, ByteArray>>(
+                            IllegalArgumentException("Old .xls format isn't supported offline. Please re-save as .xlsx or .csv.")
+                        )
+                    }
+                    if (fileName.lowercase().endsWith(".pdf")) {
+                        return@withContext Result.failure<Pair<String, ByteArray>>(
+                            IllegalArgumentException("PDF files can't be parsed directly offline. Export your statement as CSV, Excel (.xlsx), TSV, OFX, or JSON.")
+                        )
+                    }
+                    val maxBytes = 8 * 1024 * 1024 // 8 MB safety cap
                     val input = contentResolver.openInputStream(uri)
-                        ?: return@withContext Result.failure<String>(
+                        ?: return@withContext Result.failure<Pair<String, ByteArray>>(
                             IllegalStateException("Could not open selected file.")
                         )
                     input.use { stream ->
@@ -227,68 +303,69 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
                             if (read <= 0) break
                             total += read
                             if (total > maxBytes) {
-                                return@withContext Result.failure<String>(
-                                    IllegalArgumentException("File is larger than 5 MB. Please export a smaller CSV statement.")
+                                return@withContext Result.failure<Pair<String, ByteArray>>(
+                                    IllegalArgumentException("File exceeds 8 MB. Please split or export a shorter date range.")
                                 )
                             }
                             out.write(buffer, 0, read)
                         }
-                        val bytes = out.toByteArray()
-                        // Reject obvious binary files (PDF, images, XLSX zip, etc.)
-                        val sampleLen = minOf(bytes.size, 512)
-                        val nulCount = (0 until sampleLen).count { bytes[it] == 0.toByte() }
-                        if (nulCount > 4) {
-                            return@withContext Result.failure<String>(
-                                IllegalArgumentException("Please select a plain text CSV statement (not PDF or Excel).")
-                            )
-                        }
-                        val text = bytes.toString(Charsets.UTF_8)
-                        Result.success(text)
+                        Result.success(fileName to out.toByteArray())
                     }
                 }
 
-                val csvContent = readResult.getOrElse { err ->
+                val (fileName, bytes) = readResult.getOrElse { err ->
                     emitStatus(err.message ?: "Could not read selected file.")
                     return@launch
                 }
 
-                val summary = repo.importCsvStatement(csvContent)
+                val (record, summary) = repo.importStatementBytes(
+                    bytes = bytes,
+                    fileName = fileName,
+                    selectedBank = bankChoice
+                )
                 emitStatus(
                     when {
                         summary.newlyAdded > 0 ->
-                            "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
+                            "Imported ${summary.newlyAdded} ${record.bankName} txns (${record.formatLabel}, ${summary.duplicatesSkipped} dupes skipped)."
                         summary.transactionsParsed > 0 ->
-                            "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
+                            "All ${summary.transactionsParsed} transactions from $fileName are already imported."
                         else ->
-                            "No bank/UPI transaction rows found. Check that the file is a CSV statement."
+                            "No transactions found in $fileName (${record.formatLabel}). Check that it has Date, Description, and Debit/Credit/Amount columns."
                     }
                 )
             } catch (t: Throwable) {
-                emitStatus("Could not import CSV: ${t.message ?: t::class.java.simpleName}")
+                emitStatus("Could not import statement: ${t.message ?: t::class.java.simpleName}")
             } finally {
                 _isScanning.value = false
             }
         }
     }
 
+    private fun resolveDisplayName(resolver: ContentResolver, uri: Uri): String? =
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+
     fun importCsvContent(csvContent: String) {
         if (_isScanning.value) return
         viewModelScope.launch {
             _isScanning.value = true
             try {
-                val summary = repo.importCsvStatement(csvContent)
+                val summary = repo.importCsvStatement(csvContent, _selectedBank.value)
                 emitStatus(
                     when {
                         summary.newlyAdded > 0 ->
                             "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
                         summary.transactionsParsed > 0 ->
-                            "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
+                            "All ${summary.transactionsParsed} transactions are already in PaisaFlow."
                         else ->
-                            "No bank/UPI transaction rows found in this CSV file."
+                            "No bank/UPI transaction rows found in pasted text."
                     }
                 )
             } catch (t: Throwable) {
-                emitStatus("Could not read CSV statement: ${t.message ?: "Unknown error"}")
+                emitStatus("Could not parse pasted text: ${t.message ?: "Unknown error"}")
             } finally {
                 _isScanning.value = false
             }
@@ -303,17 +380,18 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
         repo.parsePreview(sender, body)
 
     fun previewCsv(text: String): List<MoneyTransaction> =
-        if (text.contains("\n") && text.contains(",")) repo.previewCsv(text) else emptyList()
+        if (text.contains("\n") && (text.contains(",") || text.contains("\t") || text.contains(";") || text.contains("|") || text.contains("<STMTTRN", ignoreCase = true) || text.contains("{"))) {
+            repo.previewCsv(text)
+        } else {
+            emptyList()
+        }
 
     fun saveParsedSms(txn: MoneyTransaction) {
         viewModelScope.launch {
             val added = repo.addTransaction(txn.copy(source = TransactionSource.PASTE))
             emitStatus(
-                if (added) {
-                    "Saved ${txn.merchant} under ${txn.category.displayName}."
-                } else {
-                    "This transaction is already in PaisaFlow."
-                }
+                if (added) "Saved ${txn.merchant} under ${txn.category.displayName}."
+                else "This transaction is already in PaisaFlow."
             )
         }
     }
@@ -336,11 +414,8 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             repo.updateTransaction(txn.id, merchant, category, note)
             repo.updateTransactionCategory(txn.copy(merchant = merchant), category, rememberMerchant)
             emitStatus(
-                if (rememberMerchant) {
-                    "Updated to ${category.displayName} & saved merchant rule."
-                } else {
-                    "Updated category to ${category.displayName}."
-                }
+                if (rememberMerchant) "Updated to ${category.displayName} & saved rule."
+                else "Updated category to ${category.displayName}."
             )
         }
     }
@@ -376,12 +451,7 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             .groupBy { it.category }
             .map { (cat, list) ->
                 val sum = list.sumOf { it.amount }
-                CategoryBreakdown(
-                    category = cat,
-                    totalAmount = sum,
-                    count = list.size,
-                    shareFraction = if (totalExpense > 0) (sum / totalExpense).toFloat() else 0f
-                )
+                CategoryBreakdown(cat, sum, list.size, if (totalExpense > 0) (sum / totalExpense).toFloat() else 0f)
             }
             .sortedByDescending { it.totalAmount }
 
@@ -390,24 +460,11 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             .groupBy { it.category }
             .map { (cat, list) ->
                 val sum = list.sumOf { it.amount }
-                CategoryBreakdown(
-                    category = cat,
-                    totalAmount = sum,
-                    count = list.size,
-                    shareFraction = if (totalIncome > 0) (sum / totalIncome).toFloat() else 0f
-                )
+                CategoryBreakdown(cat, sum, list.size, if (totalIncome > 0) (sum / totalIncome).toFloat() else 0f)
             }
             .sortedByDescending { it.totalAmount }
 
-        return MonthlyFlowSummary(
-            year = year,
-            monthZeroIndexed = month,
-            totalIncome = totalIncome,
-            totalExpense = totalExpense,
-            transactionCount = txns.size,
-            expenseByCategory = expenseByCategory,
-            incomeByCategory = incomeByCategory
-        )
+        return MonthlyFlowSummary(year, month, totalIncome, totalExpense, txns.size, expenseByCategory, incomeByCategory)
     }
 
     private data class InternalFlags(
@@ -423,7 +480,8 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     companion object {
         const val TAB_HOME = "home"
         const val TAB_TRANSACTIONS = "transactions"
-        const val TAB_CATEGORIES = "categories"
+        const val TAB_ASSISTANT = "assistant"
         const val TAB_MESSAGES = "messages"
+        const val TAB_CATEGORIES = "categories"
     }
 }

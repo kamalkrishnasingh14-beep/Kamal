@@ -26,13 +26,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CurrencyRupee
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
@@ -76,10 +79,14 @@ fun HomeScreen(
     state: PaisaFlowUiState,
     isAppLockEnabled: Boolean,
     hideBalances: Boolean,
+    touchToSpeakEnabled: Boolean,
     onToggleHideBalances: () -> Unit,
+    onToggleTouchToSpeak: () -> Unit,
+    onSpeakText: (String) -> Unit,
     onOpenProtection: () -> Unit,
     onSyncSms: () -> Unit,
     onImportCsv: () -> Unit,
+    onOpenAssistant: () -> Unit,
     onOpenMessages: () -> Unit,
     onAddManual: () -> Unit,
     onPrevMonth: () -> Unit,
@@ -148,12 +155,20 @@ fun HomeScreen(
                         color = if (isAppLockEnabled || state.hasSmsPermission || !state.isSmsInboxEnabled) EmeraldPrimary else TextSecondary
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Paisa3DIconButton(
+                        icon = Icons.Rounded.RecordVoiceOver,
+                        contentDescription = if (touchToSpeakEnabled) "Turn off touch to speak" else "Turn on touch to speak",
+                        onClick = onToggleTouchToSpeak,
+                        size = 38.dp,
+                        depth = 3.dp,
+                        palette = if (touchToSpeakEnabled) Button3DPalette.Cyan else Button3DPalette.Slate
+                    )
                     Paisa3DIconButton(
                         icon = if (hideBalances) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
                         contentDescription = if (hideBalances) "Show balances" else "Hide balances",
                         onClick = onToggleHideBalances,
-                        size = 40.dp,
+                        size = 38.dp,
                         depth = 3.dp,
                         palette = Button3DPalette.Slate
                     )
@@ -161,7 +176,7 @@ fun HomeScreen(
                         icon = Icons.Rounded.Shield,
                         contentDescription = "App protection",
                         onClick = onOpenProtection,
-                        size = 40.dp,
+                        size = 38.dp,
                         depth = 3.dp,
                         palette = if (isAppLockEnabled) Button3DPalette.Emerald else Button3DPalette.Amber
                     )
@@ -169,7 +184,7 @@ fun HomeScreen(
                         icon = Icons.Rounded.Sync,
                         contentDescription = if (state.isSmsInboxEnabled) "Sync SMS" else "Refresh transactions",
                         onClick = onSyncSms,
-                        size = 40.dp,
+                        size = 38.dp,
                         depth = 3.dp,
                         palette = Button3DPalette.Emerald
                     )
@@ -179,7 +194,17 @@ fun HomeScreen(
 
         // Month selector + Hero Money Flow Card
         item {
-            ElevatedCard3D {
+            ElevatedCard3D(
+                modifier = if (touchToSpeakEnabled && !hideBalances) {
+                    Modifier.clickable {
+                        onSpeakText(
+                            "For ${Formatters.formatMonthLabel(state.selectedYear, state.selectedMonth)}, net flow is ${Formatters.formatInr(summary.netFlow)}. Income ${Formatters.formatInr(summary.totalIncome)}, expense ${Formatters.formatInr(summary.totalExpense)} across ${summary.transactionCount} transactions."
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -298,33 +323,29 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Paisa3DButton(
-                    text = when {
-                        state.isScanningSms -> "Working…"
-                        state.isSmsInboxEnabled -> "Sync SMS"
-                        else -> "Import CSV"
-                    },
+                    text = if (state.isScanningSms) "Working…" else "Upload File",
                     onClick = if (state.isSmsInboxEnabled) onSyncSms else onImportCsv,
-                    icon = Icons.Rounded.Sms,
+                    icon = Icons.Rounded.UploadFile,
                     palette = Button3DPalette.Emerald,
                     loading = state.isScanningSms,
                     shimmer = true,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 13.dp),
-                    modifier = Modifier.weight(1f)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                    modifier = Modifier.weight(1.05f)
                 )
                 Paisa3DButton(
-                    text = if (state.isSmsInboxEnabled) "Paste SMS" else "Share / Paste",
-                    onClick = onOpenMessages,
-                    icon = Icons.Rounded.Tune,
+                    text = "Ask AI",
+                    onClick = onOpenAssistant,
+                    icon = Icons.Rounded.AutoAwesome,
                     palette = Button3DPalette.Cyan,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 13.dp),
-                    modifier = Modifier.weight(1f)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                    modifier = Modifier.weight(0.9f)
                 )
                 Paisa3DButton(
                     text = "Add",
                     onClick = onAddManual,
                     icon = Icons.Rounded.Add,
                     palette = Button3DPalette.Slate,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 13.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
                     modifier = Modifier.weight(0.75f)
                 )
             }

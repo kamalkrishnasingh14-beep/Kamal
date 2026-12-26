@@ -8,6 +8,7 @@ import com.paisaflow.app.data.model.FlowCategory
 import com.paisaflow.app.data.model.MerchantRule
 import com.paisaflow.app.data.model.MoneyTransaction
 import com.paisaflow.app.data.model.PaymentMode
+import com.paisaflow.app.data.model.StatementImportRecord
 import com.paisaflow.app.data.model.TransactionSource
 import com.paisaflow.app.data.model.TransactionType
 
@@ -49,12 +50,30 @@ class PaisaFlowDatabaseHelper(context: Context) :
             )
             """.trimIndent()
         )
+        createStatementImportsTable(db)
+    }
+
+    private fun createStatementImportsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_IMPORTS (
+                id TEXT PRIMARY KEY,
+                file_name TEXT NOT NULL,
+                bank_name TEXT NOT NULL,
+                format_label TEXT NOT NULL,
+                rows_read INTEGER NOT NULL,
+                added_count INTEGER NOT NULL,
+                duplicates_skipped INTEGER NOT NULL,
+                imported_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_TXNS")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_RULES")
-        onCreate(db)
+        if (oldVersion < 2) {
+            createStatementImportsTable(db)
+        }
     }
 
     fun insertTransactionIfNew(txn: MoneyTransaction): Boolean {
@@ -188,6 +207,55 @@ class PaisaFlowDatabaseHelper(context: Context) :
         writableDatabase.delete(TABLE_RULES, "merchant_key = ?", arrayOf(merchantKey))
     }
 
+    fun insertStatementImport(record: StatementImportRecord) {
+        val values = ContentValues().apply {
+            put("id", record.id)
+            put("file_name", record.fileName)
+            put("bank_name", record.bankName)
+            put("format_label", record.formatLabel)
+            put("rows_read", record.rowsRead)
+            put("added_count", record.addedCount)
+            put("duplicates_skipped", record.duplicatesSkipped)
+            put("imported_at_ms", record.importedAtMillis)
+        }
+        writableDatabase.insertWithOnConflict(
+            TABLE_IMPORTS,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    fun getAllStatementImports(): List<StatementImportRecord> {
+        val list = mutableListOf<StatementImportRecord>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM $TABLE_IMPORTS ORDER BY imported_at_ms DESC",
+            null
+        ).use { c ->
+            val idIdx = c.getColumnIndexOrThrow("id")
+            val nameIdx = c.getColumnIndexOrThrow("file_name")
+            val bankIdx = c.getColumnIndexOrThrow("bank_name")
+            val fmtIdx = c.getColumnIndexOrThrow("format_label")
+            val rowsIdx = c.getColumnIndexOrThrow("rows_read")
+            val addedIdx = c.getColumnIndexOrThrow("added_count")
+            val dupesIdx = c.getColumnIndexOrThrow("duplicates_skipped")
+            val tsIdx = c.getColumnIndexOrThrow("imported_at_ms")
+            while (c.moveToNext()) {
+                list += StatementImportRecord(
+                    id = c.getString(idIdx),
+                    fileName = c.getString(nameIdx),
+                    bankName = c.getString(bankIdx),
+                    formatLabel = c.getString(fmtIdx),
+                    rowsRead = c.getInt(rowsIdx),
+                    addedCount = c.getInt(addedIdx),
+                    duplicatesSkipped = c.getInt(dupesIdx),
+                    importedAtMillis = c.getLong(tsIdx)
+                )
+            }
+        }
+        return list
+    }
+
     private fun MoneyTransaction.toContentValues(): ContentValues = ContentValues().apply {
         put("id", id)
         put("amount", amount)
@@ -209,8 +277,9 @@ class PaisaFlowDatabaseHelper(context: Context) :
 
     companion object {
         private const val DB_NAME = "paisaflow.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_TXNS = "transactions"
         private const val TABLE_RULES = "merchant_rules"
+        private const val TABLE_IMPORTS = "statement_imports"
     }
 }

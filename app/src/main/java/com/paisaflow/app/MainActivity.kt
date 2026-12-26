@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -24,9 +25,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DonutLarge
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Snackbar
@@ -54,6 +55,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.paisaflow.app.data.model.MoneyTransaction
+import com.paisaflow.app.data.model.TransactionType
 import com.paisaflow.app.data.security.AppLockManager
 import com.paisaflow.app.data.security.BiometricHelper
 import com.paisaflow.app.ui.components.AddManualTransactionSheet
@@ -64,6 +66,7 @@ import com.paisaflow.app.ui.components.PaisaFlowLockScreen
 import com.paisaflow.app.ui.components.PinOverlayMode
 import com.paisaflow.app.ui.components.SecurityProtectionSheet
 import com.paisaflow.app.ui.components.TransactionDetailSheet
+import com.paisaflow.app.ui.screens.AssistantScreen
 import com.paisaflow.app.ui.screens.CategoriesScreen
 import com.paisaflow.app.ui.screens.HomeScreen
 import com.paisaflow.app.ui.screens.MessagesScreen
@@ -75,6 +78,8 @@ import com.paisaflow.app.ui.theme.PaisaFlowTheme
 import com.paisaflow.app.ui.theme.SurfaceCard
 import com.paisaflow.app.ui.theme.TextPrimary
 import com.paisaflow.app.ui.theme.TextSecondary
+import com.paisaflow.app.ui.util.Formatters
+import com.paisaflow.app.ui.util.SpeechController
 
 class MainActivity : FragmentActivity() {
 
@@ -129,8 +134,18 @@ private fun PaisaFlowRoot(
     val security by lockManager.settings.collectAsStateWithLifecycle()
     val isLocked by lockManager.isLocked.collectAsStateWithLifecycle()
     val sharedText by vm.pendingSharedText.collectAsStateWithLifecycle()
+    val selectedBank by vm.selectedBank.collectAsStateWithLifecycle()
+    val touchToSpeak by vm.touchToSpeakEnabled.collectAsStateWithLifecycle()
+    val chatMessages by vm.chatMessages.collectAsStateWithLifecycle()
     val categoryFilter by vm.selectedCategoryFilter.collectAsStateWithLifecycle()
     val typeFilter by vm.selectedTypeFilter.collectAsStateWithLifecycle()
+
+    // Offline Text-to-Speech controller (zero permissions)
+    val speechController = remember(context) { SpeechController(context) }
+    val isSpeaking by speechController.isSpeaking.collectAsStateWithLifecycle()
+    DisposableEffect(speechController) {
+        onDispose { speechController.release() }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var editingTransaction by remember { mutableStateOf<MoneyTransaction?>(null) }
@@ -138,6 +153,9 @@ private fun PaisaFlowRoot(
     var showSecuritySheet by remember { mutableStateOf(false) }
     var pinFlowMode by remember { mutableStateOf<PinOverlayMode?>(null) }
     var pickerErrorDialog by remember { mutableStateOf<String?>(null) }
+    var pendingVoiceTarget by remember { mutableStateOf("assistant") }
+    var voiceAssistantText by remember { mutableStateOf<String?>(null) }
+    var voiceSearchText by remember { mutableStateOf<String?>(null) }
 
     val biometricAvailable = remember {
         runCatching { BiometricHelper.isBiometricAvailable(context) }.getOrDefault(false)
@@ -158,7 +176,10 @@ private fun PaisaFlowRoot(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_STOP -> lockManager.onAppBackgrounded()
+                Lifecycle.Event.ON_STOP -> {
+                    speechController.stop()
+                    lockManager.onAppBackgrounded()
+                }
                 Lifecycle.Event.ON_START -> lockManager.onAppForegrounded()
                 Lifecycle.Event.ON_RESUME -> vm.refreshPermissionState()
                 else -> Unit
@@ -186,35 +207,67 @@ private fun PaisaFlowRoot(
         }
     }
 
+    // Zero-permission Speech-to-Text via Android's built-in RecognizerIntent
+    val speechRecognizerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+            if (!spoken.isNullOrBlank()) {
+                if (pendingVoiceTarget == "search") {
+                    voiceSearchText = spoken
+                } else {
+                    voiceAssistantText = spoken
+                }
+            }
+        }
+    }
+
+    val launchSpeechToText: (String) -> Unit = { target ->
+        pendingVoiceTarget = target
+        lockManager.suppressNextAutoLock()
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            putExtra(
+                RecognizerIntent.EXTRA_PROMPT,
+                if (target == "search") "Speak merchant, bank, or category" else "Ask PaisaFlow AI or say 'add expense 250 Swiggy'"
+            )
+        }
+        runCatching {
+            speechRecognizerLauncher.launch(intent)
+        }.onFailure {
+            lockManager.clearSuppressAutoLock()
+            vm.showStatusMessage("Speech recognition is not available on this device.")
+        }
+    }
+
     val smsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         vm.refreshPermissionState()
-        val readGranted = results[Manifest.permission.READ_SMS] == true
-        if (readGranted) {
+        if (results[Manifest.permission.READ_SMS] == true) {
             vm.syncSmsInbox()
         }
     }
 
-    // Universal file picker launcher handling both data URI and ClipData URI
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             val uri = result.data?.data ?: result.data?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
             if (uri != null) {
-                vm.importCsvFromUri(context.contentResolver, uri)
+                vm.importStatementFromUri(context.contentResolver, uri)
             } else {
-                vm.showStatusMessage("No file returned from picker. Try selecting a .csv file or pasting CSV rows.")
+                vm.showStatusMessage("No file returned. Try selecting a CSV, XLSX, OFX, or JSON statement.")
             }
         }
     }
 
-    // 3-tier universal picker:
-    // 1. ACTION_GET_CONTENT (*/* + CATEGORY_OPENABLE) wrapped in chooser (widest OEM compatibility)
-    // 2. ACTION_OPEN_DOCUMENT (*/* + CATEGORY_OPENABLE, no EXTRA_MIME_TYPES bug)
-    // 3. ACTION_GET_CONTENT (text/* + CATEGORY_OPENABLE)
-    val launchCsvPicker: () -> Unit = {
+    val launchStatementPicker: () -> Unit = {
         lockManager.suppressNextAutoLock()
         val attempts = listOf(
             "Chooser GET_CONTENT" to Intent.createChooser(
@@ -222,7 +275,7 @@ private fun PaisaFlowRoot(
                     type = "*/*"
                     addCategory(Intent.CATEGORY_OPENABLE)
                 },
-                "Select Bank / UPI CSV Statement"
+                "Select Bank Statement (CSV / Excel / OFX / JSON)"
             ),
             "OPEN_DOCUMENT" to Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 type = "*/*"
@@ -233,36 +286,27 @@ private fun PaisaFlowRoot(
                 addCategory(Intent.CATEGORY_OPENABLE)
             }
         )
-
         var launched = false
         val errors = mutableListOf<String>()
         for ((label, intent) in attempts) {
-            val result = runCatching { filePickerLauncher.launch(intent) }
-            if (result.isSuccess) {
+            val res = runCatching { filePickerLauncher.launch(intent) }
+            if (res.isSuccess) {
                 launched = true
                 break
             } else {
-                val err = result.exceptionOrNull()
-                errors += "$label: ${err?.javaClass?.simpleName ?: "error"}"
+                errors += "$label: ${res.exceptionOrNull()?.javaClass?.simpleName ?: "error"}"
             }
         }
-
         if (!launched) {
             lockManager.clearSuppressAutoLock()
-            pickerErrorDialog = buildString {
-                append("Could not open your phone's file picker.\n\n")
-                append(errors.joinToString("\n"))
-                append("\n\nTip: You can copy your CSV statement rows or bank SMS text and paste them directly in the Import tab.")
-            }
+            pickerErrorDialog = "Could not open file picker.\n\n${errors.joinToString("\n")}\n\nTip: Paste CSV, OFX, JSON, or SMS rows directly in the Import tab."
         }
     }
 
     val launchSmsPermissionSafely: () -> Unit = {
         lockManager.suppressNextAutoLock()
         runCatching {
-            smsPermissionLauncher.launch(
-                arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
-            )
+            smsPermissionLauncher.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS))
         }.onFailure { err ->
             lockManager.clearSuppressAutoLock()
             vm.showStatusMessage("Could not request SMS permission: ${err.message ?: err::class.java.simpleName}")
@@ -275,20 +319,16 @@ private fun PaisaFlowRoot(
             val clipboardText = runCatching {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 val clip = cm?.primaryClip
-                if (clip != null && clip.itemCount > 0) {
-                    clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
-                } else {
-                    null
-                }
+                if (clip != null && clip.itemCount > 0) clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim() else null
             }.getOrNull()
 
             if (!clipboardText.isNullOrBlank() &&
                 (vm.previewSms("", clipboardText) != null || vm.previewCsv(clipboardText).isNotEmpty())
             ) {
                 vm.handleSharedText(clipboardText)
-                vm.showStatusMessage("Found transaction text in clipboard — review & tap Save/Import.")
+                vm.showStatusMessage("Found transaction text in clipboard — review & import.")
             } else {
-                vm.showStatusMessage("Refreshed. Copy a bank SMS or tap Import CSV to add transactions.")
+                vm.showStatusMessage("Refreshed. Upload CSV/Excel/OFX/JSON or ask AI to add a transaction.")
             }
         } else if (state.hasSmsPermission) {
             vm.syncSmsInbox()
@@ -297,12 +337,20 @@ private fun PaisaFlowRoot(
         }
     }
 
+    val openTransactionWithSpeech: (MoneyTransaction) -> Unit = { txn ->
+        if (touchToSpeak) {
+            val dir = if (txn.type == TransactionType.CREDIT) "Income" else "Expense"
+            val bankPart = txn.bankName?.let { " from $it" }.orEmpty()
+            speechController.speak(
+                "$dir of ${Formatters.formatInr(txn.amount)} at ${txn.merchant}, category ${txn.category.displayName}, via ${txn.paymentMode.label}$bankPart."
+            )
+        }
+        editingTransaction = txn
+    }
+
     LaunchedEffect(state.statusMessageId) {
         val msg = state.statusMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(
-            message = msg,
-            duration = SnackbarDuration.Long
-        )
+        snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Long)
         vm.clearStatusMessage()
     }
 
@@ -310,13 +358,14 @@ private fun PaisaFlowRoot(
         listOf(
             NavTabItem(PaisaFlowViewModel.TAB_HOME, "Flow", Icons.Rounded.Home),
             NavTabItem(PaisaFlowViewModel.TAB_TRANSACTIONS, "History", Icons.AutoMirrored.Rounded.ReceiptLong),
-            NavTabItem(PaisaFlowViewModel.TAB_CATEGORIES, "Categories", Icons.Rounded.DonutLarge),
+            NavTabItem(PaisaFlowViewModel.TAB_ASSISTANT, "AI", Icons.Rounded.AutoAwesome),
             NavTabItem(
                 PaisaFlowViewModel.TAB_MESSAGES,
-                if (state.isSmsInboxEnabled) "Messages" else "Import",
-                if (state.isSmsInboxEnabled) Icons.Rounded.Sms else Icons.Rounded.UploadFile,
+                "Import",
+                Icons.Rounded.UploadFile,
                 badgeCount = if (state.isSmsInboxEnabled && !state.hasSmsPermission) 1 else 0
-            )
+            ),
+            NavTabItem(PaisaFlowViewModel.TAB_CATEGORIES, "Stats", Icons.Rounded.DonutLarge)
         )
     }
 
@@ -339,15 +388,19 @@ private fun PaisaFlowRoot(
                         state = state,
                         isAppLockEnabled = security.appLockEnabled,
                         hideBalances = security.hideBalances,
+                        touchToSpeakEnabled = touchToSpeak,
                         onToggleHideBalances = { lockManager.setHideBalances(!security.hideBalances) },
+                        onToggleTouchToSpeak = { vm.setTouchToSpeak(!touchToSpeak) },
+                        onSpeakText = speechController::speak,
                         onOpenProtection = { showSecuritySheet = true },
                         onSyncSms = triggerRefresh,
-                        onImportCsv = launchCsvPicker,
+                        onImportCsv = launchStatementPicker,
+                        onOpenAssistant = { vm.selectTab(PaisaFlowViewModel.TAB_ASSISTANT) },
                         onOpenMessages = { vm.selectTab(PaisaFlowViewModel.TAB_MESSAGES) },
                         onAddManual = { showAddSheet = true },
                         onPrevMonth = { vm.shiftMonth(-1) },
                         onNextMonth = { vm.shiftMonth(1) },
-                        onOpenTransaction = { editingTransaction = it },
+                        onOpenTransaction = openTransactionWithSpeech,
                         onOpenCategory = { cat -> vm.openTransactionsForCategory(cat, null) },
                         onSeeAllTransactions = { vm.selectTab(PaisaFlowViewModel.TAB_TRANSACTIONS) }
                     )
@@ -356,9 +409,47 @@ private fun PaisaFlowRoot(
                         state = state,
                         selectedCategory = categoryFilter,
                         selectedType = typeFilter,
+                        voiceSearchText = voiceSearchText,
+                        onConsumeVoiceSearch = { voiceSearchText = null },
+                        onStartVoiceSearch = { launchSpeechToText("search") },
                         onSelectCategory = vm::setCategoryFilter,
                         onSelectType = vm::setTypeFilter,
-                        onOpenTransaction = { editingTransaction = it }
+                        onOpenTransaction = openTransactionWithSpeech
+                    )
+
+                    PaisaFlowViewModel.TAB_ASSISTANT -> AssistantScreen(
+                        messages = chatMessages,
+                        touchToSpeakEnabled = touchToSpeak,
+                        isSpeaking = isSpeaking,
+                        voiceInputText = voiceAssistantText,
+                        onConsumeVoiceText = { voiceAssistantText = null },
+                        onToggleTouchToSpeak = { vm.setTouchToSpeak(!touchToSpeak) },
+                        onStartVoiceInput = { launchSpeechToText("assistant") },
+                        onSendMessage = { q ->
+                            vm.sendAssistantMessage(q) { reply ->
+                                if (touchToSpeak) speechController.speak(reply)
+                            }
+                        },
+                        onSpeakText = speechController::speak,
+                        onStopSpeaking = speechController::stop,
+                        onClearChat = vm::clearChat
+                    )
+
+                    PaisaFlowViewModel.TAB_MESSAGES -> MessagesScreen(
+                        state = state,
+                        selectedBank = selectedBank,
+                        sharedText = sharedText,
+                        onSelectBank = vm::selectBank,
+                        onConsumeSharedText = vm::consumeSharedText,
+                        onRequestPermission = launchSmsPermissionSafely,
+                        onScanInbox = vm::syncSmsInbox,
+                        onImportStatement = launchStatementPicker,
+                        onToggleAutoCapture = vm::setAutoCapture,
+                        onPreviewSms = vm::previewSms,
+                        onPreviewCsv = vm::previewCsv,
+                        onImportCsvText = vm::importCsvContent,
+                        onSaveParsedSms = vm::saveParsedSms,
+                        onDeleteRule = vm::deleteRule
                     )
 
                     PaisaFlowViewModel.TAB_CATEGORIES -> CategoriesScreen(
@@ -366,21 +457,6 @@ private fun PaisaFlowRoot(
                         onPrevMonth = { vm.shiftMonth(-1) },
                         onNextMonth = { vm.shiftMonth(1) },
                         onOpenCategory = { cat, type -> vm.openTransactionsForCategory(cat, type) }
-                    )
-
-                    PaisaFlowViewModel.TAB_MESSAGES -> MessagesScreen(
-                        state = state,
-                        sharedText = sharedText,
-                        onConsumeSharedText = vm::consumeSharedText,
-                        onRequestPermission = launchSmsPermissionSafely,
-                        onScanInbox = vm::syncSmsInbox,
-                        onImportCsv = launchCsvPicker,
-                        onToggleAutoCapture = vm::setAutoCapture,
-                        onPreviewSms = vm::previewSms,
-                        onPreviewCsv = vm::previewCsv,
-                        onImportCsvText = vm::importCsvContent,
-                        onSaveParsedSms = vm::saveParsedSms,
-                        onDeleteRule = vm::deleteRule
                     )
                 }
             }
@@ -438,16 +514,11 @@ private fun PaisaFlowRoot(
                             lockManager.setPinAndEnableLock(confirmedPin)
                             pinFlowMode = null
                         }
-
                         PinOverlayMode.VERIFY_TO_DISABLE -> {
                             lockManager.disableAppLock()
                             pinFlowMode = null
                         }
-
-                        PinOverlayMode.VERIFY_TO_CHANGE -> {
-                            pinFlowMode = PinOverlayMode.SETUP
-                        }
-
+                        PinOverlayMode.VERIFY_TO_CHANGE -> pinFlowMode = PinOverlayMode.SETUP
                         PinOverlayMode.UNLOCK -> pinFlowMode = null
                     }
                 },
@@ -513,11 +584,7 @@ private fun PaisaFlowRoot(
                 onDismiss = { showSecuritySheet = false },
                 onToggleAppLock = { enable ->
                     showSecuritySheet = false
-                    pinFlowMode = if (enable) {
-                        PinOverlayMode.SETUP
-                    } else {
-                        PinOverlayMode.VERIFY_TO_DISABLE
-                    }
+                    pinFlowMode = if (enable) PinOverlayMode.SETUP else PinOverlayMode.VERIFY_TO_DISABLE
                 },
                 onChangePin = {
                     showSecuritySheet = false

@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -24,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,7 +37,9 @@ import androidx.compose.ui.unit.dp
 import com.paisaflow.app.data.model.FlowCategory
 import com.paisaflow.app.data.model.MoneyTransaction
 import com.paisaflow.app.data.model.TransactionType
+import com.paisaflow.app.ui.components.Button3DPalette
 import com.paisaflow.app.ui.components.ElevatedCard3D
+import com.paisaflow.app.ui.components.Paisa3DIconButton
 import com.paisaflow.app.ui.components.Paisa3DPillButton
 import com.paisaflow.app.ui.components.TransactionRowCard
 import com.paisaflow.app.ui.components.color
@@ -58,12 +62,22 @@ fun TransactionsScreen(
     state: PaisaFlowUiState,
     selectedCategory: FlowCategory?,
     selectedType: TransactionType?,
+    voiceSearchText: String? = null,
+    onConsumeVoiceSearch: () -> Unit = {},
+    onStartVoiceSearch: () -> Unit = {},
     onSelectCategory: (FlowCategory?) -> Unit,
     onSelectType: (TransactionType?) -> Unit,
     onOpenTransaction: (MoneyTransaction) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var searchQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(voiceSearchText) {
+        if (!voiceSearchText.isNullOrBlank()) {
+            searchQuery = voiceSearchText
+            onConsumeVoiceSearch()
+        }
+    }
 
     val filtered = remember(state.transactions, selectedCategory, selectedType, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -105,25 +119,38 @@ fun TransactionsScreen(
                     color = TextSecondary
                 )
                 Spacer(Modifier.height(12.dp))
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search merchant, bank, category, or SMS…") },
-                    leadingIcon = {
-                        Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary)
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = TextSecondary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search merchant, bank, category…") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Search, contentDescription = null, tint = TextSecondary)
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear", tint = TextSecondary)
+                                }
                             }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = paisaTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = paisaTextFieldColors(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Paisa3DIconButton(
+                        icon = Icons.Rounded.Mic,
+                        contentDescription = "Voice search",
+                        onClick = onStartVoiceSearch,
+                        size = 46.dp,
+                        depth = 4.dp,
+                        palette = Button3DPalette.Cyan
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Paisa3DPillButton(

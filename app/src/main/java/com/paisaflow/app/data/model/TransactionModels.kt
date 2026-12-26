@@ -113,3 +113,21 @@ data class MonthlyFlowSummary(
 ) {
     val netFlow: Double get() = totalIncome - totalExpense
 }
+
+data class StatementImportRecord(
+    val id: String = UUID.randomUUID().toString(),
+    val fileName: String,
+    val bankName: String,
+    val formatLabel: String,
+    val rowsRead: Int,
+    val addedCount: Int,
+    val duplicatesSkipped: Int,
+    val importedAtMillis: Long = System.currentTimeMillis()
+)
+
+data class AssistantChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String,
+    val isUser: Boolean,
+    val timestampMillis: Long = System.currentTimeMillis()
+)
