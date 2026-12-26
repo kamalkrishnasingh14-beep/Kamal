@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,8 +23,11 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +36,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +59,8 @@ import com.paisaflow.app.ui.components.paisaTextFieldColors
 import com.paisaflow.app.ui.state.PaisaFlowUiState
 import com.paisaflow.app.ui.theme.BorderSubtle
 import com.paisaflow.app.ui.theme.CoralExpense
+import com.paisaflow.app.ui.theme.CyanAccent
+import com.paisaflow.app.ui.theme.CyanSoft
 import com.paisaflow.app.ui.theme.EmeraldPrimary
 import com.paisaflow.app.ui.theme.EmeraldSoft
 import com.paisaflow.app.ui.theme.SurfaceCard
@@ -68,8 +73,11 @@ import com.paisaflow.app.ui.util.Formatters
 @Composable
 fun MessagesScreen(
     state: PaisaFlowUiState,
+    sharedText: String?,
+    onConsumeSharedText: () -> Unit,
     onRequestPermission: () -> Unit,
     onScanInbox: () -> Unit,
+    onImportCsv: () -> Unit,
     onToggleAutoCapture: (Boolean) -> Unit,
     onPreviewSms: (String, String) -> MoneyTransaction?,
     onSaveParsedSms: (MoneyTransaction) -> Unit,
@@ -78,6 +86,15 @@ fun MessagesScreen(
 ) {
     var senderInput by remember { mutableStateOf("AD-HDFCBK") }
     var smsBodyInput by remember { mutableStateOf("") }
+
+    // Pre-fill parser automatically whenever user shares a UPI/bank message from another app
+    LaunchedEffect(sharedText) {
+        if (!sharedText.isNullOrBlank()) {
+            smsBodyInput = sharedText
+            onConsumeSharedText()
+        }
+    }
+
     val preview = remember(senderInput, smsBodyInput, state.rules) {
         if (smsBodyInput.isBlank()) null else onPreviewSms(senderInput, smsBodyInput)
     }
@@ -90,19 +107,23 @@ fun MessagesScreen(
         item {
             Column {
                 Text(
-                    text = "Message Sync",
+                    text = if (state.isSmsInboxEnabled) "Message Sync" else "Import UPI Flow",
                     style = MaterialTheme.typography.headlineMedium,
                     color = TextPrimary
                 )
                 Text(
-                    text = "Fetch money flow directly from bank & UPI SMS alerts",
+                    text = if (state.isSmsInboxEnabled) {
+                        "Fetch money flow from bank SMS, CSV statements, or shared text"
+                    } else {
+                        "Zero-permission UPI & bank tracking built for Play Protect"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
             }
         }
 
-        // Privacy badge
+        // Privacy / Play Protect badge
         item {
             Row(
                 modifier = Modifier
@@ -114,14 +135,18 @@ fun MessagesScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Lock,
+                    imageVector = if (state.isSmsInboxEnabled) Icons.Rounded.Lock else Icons.Rounded.Shield,
                     contentDescription = null,
                     tint = EmeraldPrimary,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    text = "100% on-device parsing. Your messages never leave your phone.",
+                    text = if (state.isSmsInboxEnabled) {
+                        "100% on-device parsing. Your messages never leave your phone."
+                    } else {
+                        "Play-Protect-safe: zero SMS, Accessibility, Notification, or Storage permissions. 100% on-device."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = EmeraldPrimary,
                     fontWeight = FontWeight.SemiBold
@@ -129,7 +154,7 @@ fun MessagesScreen(
             }
         }
 
-        // SMS Inbox Scanner Card
+        // CSV Bank / UPI Statement Importer (works in BOTH flavors with ZERO permissions!)
         item {
             ElevatedCard3D {
                 Column(
@@ -143,29 +168,25 @@ fun MessagesScreen(
                             modifier = Modifier
                                 .size(44.dp)
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(SurfaceInset),
+                                .background(EmeraldSoft),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = if (state.hasSmsPermission) Icons.Rounded.CheckCircle else Icons.Rounded.Sms,
+                                imageVector = Icons.Rounded.UploadFile,
                                 contentDescription = null,
-                                tint = if (state.hasSmsPermission) EmeraldPrimary else TextSecondary
+                                tint = EmeraldPrimary
                             )
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (state.hasSmsPermission) "SMS Access Granted" else "SMS Permission Needed",
+                                text = "Import Bank / UPI Statement",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = TextPrimary,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = if (state.hasSmsPermission) {
-                                    "Ready to scan inbox and auto-categorize transactions."
-                                } else {
-                                    "Allow READ_SMS & RECEIVE_SMS to detect bank transactions automatically."
-                                },
+                                text = "Select a CSV statement from HDFC, SBI, ICICI, Axis, or Kotak to auto-categorize months of UPI spends.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -173,58 +194,170 @@ fun MessagesScreen(
                     }
 
                     Paisa3DButton(
-                        text = when {
-                            state.isScanningSms -> "Scanning Inbox…"
-                            state.hasSmsPermission -> "Scan SMS Inbox Now"
-                            else -> "Grant SMS Access"
-                        },
-                        onClick = if (state.hasSmsPermission) onScanInbox else onRequestPermission,
-                        icon = if (state.hasSmsPermission) Icons.Rounded.Sync else Icons.Rounded.Sms,
-                        palette = if (state.hasSmsPermission) Button3DPalette.Emerald else Button3DPalette.Amber,
+                        text = if (state.isScanningSms) "Importing…" else "Import CSV Statement",
+                        onClick = onImportCsv,
+                        icon = Icons.Rounded.UploadFile,
+                        palette = Button3DPalette.Emerald,
                         loading = state.isScanningSms,
                         shimmer = true,
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(SurfaceInset)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Live Auto-Capture",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = TextPrimary
-                            )
-                            Text(
-                                text = "Categorize incoming bank SMS automatically",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextSecondary
-                            )
+                    if (!state.isSmsInboxEnabled) {
+                        state.lastScanSummary?.let { s ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ScanMetricBox("Rows", "${s.totalMessagesRead}", Modifier.weight(1f))
+                                ScanMetricBox("Added", "${s.newlyAdded}", Modifier.weight(1f))
+                                ScanMetricBox("Dupes", "${s.duplicatesSkipped}", Modifier.weight(1f))
+                                ScanMetricBox("Skipped", "${s.ignoredNonFinancial}", Modifier.weight(1f))
+                            }
                         }
-                        Switch(
-                            checked = state.autoCaptureEnabled,
-                            onCheckedChange = onToggleAutoCapture,
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = SurfaceInset,
-                                checkedTrackColor = EmeraldPrimary
-                            )
+                    }
+                }
+            }
+        }
+
+        // Share-from-Messages / UPI App guide card
+        item {
+            ElevatedCard3D {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CyanSoft),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = null,
+                            tint = CyanAccent
                         )
                     }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "One-Tap Share from Messages",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Long-press any bank SMS or UPI receipt in Google Messages, GPay, PhonePe, or Paytm → tap Share → choose PaisaFlow.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+        }
 
-                    state.lastScanSummary?.let { s ->
+        // SMS Inbox Scanner Card (ONLY in fullSms flavor)
+        if (state.isSmsInboxEnabled) {
+            item {
+                ElevatedCard3D {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(SurfaceInset),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (state.hasSmsPermission) Icons.Rounded.CheckCircle else Icons.Rounded.Sms,
+                                    contentDescription = null,
+                                    tint = if (state.hasSmsPermission) EmeraldPrimary else TextSecondary
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (state.hasSmsPermission) "SMS Access Granted" else "SMS Permission Needed",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = if (state.hasSmsPermission) {
+                                        "Ready to scan inbox and auto-categorize transactions."
+                                    } else {
+                                        "Allow READ_SMS & RECEIVE_SMS to detect bank transactions automatically."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+
+                        Paisa3DButton(
+                            text = when {
+                                state.isScanningSms -> "Scanning Inbox…"
+                                state.hasSmsPermission -> "Scan SMS Inbox Now"
+                                else -> "Grant SMS Access"
+                            },
+                            onClick = if (state.hasSmsPermission) onScanInbox else onRequestPermission,
+                            icon = if (state.hasSmsPermission) Icons.Rounded.Sync else Icons.Rounded.Sms,
+                            palette = if (state.hasSmsPermission) Button3DPalette.Emerald else Button3DPalette.Amber,
+                            loading = state.isScanningSms,
+                            shimmer = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(SurfaceInset)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            ScanMetricBox("Read", "${s.totalMessagesRead}", Modifier.weight(1f))
-                            ScanMetricBox("Added", "${s.newlyAdded}", Modifier.weight(1f))
-                            ScanMetricBox("Dupes", "${s.duplicatesSkipped}", Modifier.weight(1f))
-                            ScanMetricBox("Ignored", "${s.ignoredNonFinancial}", Modifier.weight(1f))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Live Auto-Capture",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "Categorize incoming bank SMS automatically",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            Switch(
+                                checked = state.autoCaptureEnabled,
+                                onCheckedChange = onToggleAutoCapture,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = SurfaceInset,
+                                    checkedTrackColor = EmeraldPrimary
+                                )
+                            )
+                        }
+
+                        state.lastScanSummary?.let { s ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ScanMetricBox("Read", "${s.totalMessagesRead}", Modifier.weight(1f))
+                                ScanMetricBox("Added", "${s.newlyAdded}", Modifier.weight(1f))
+                                ScanMetricBox("Dupes", "${s.duplicatesSkipped}", Modifier.weight(1f))
+                                ScanMetricBox("Ignored", "${s.ignoredNonFinancial}", Modifier.weight(1f))
+                            }
                         }
                     }
                 }

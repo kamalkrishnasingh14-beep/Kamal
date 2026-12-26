@@ -139,11 +139,12 @@ fun HomeScreen(
                     Text(
                         text = when {
                             isAppLockEnabled -> "Protected · PIN lock active"
-                            state.hasSmsPermission -> "SMS auto-sync active"
+                            state.isSmsInboxEnabled && state.hasSmsPermission -> "SMS auto-sync active"
+                            !state.isSmsInboxEnabled -> "Play-Protect-safe · On-device"
                             else -> "Tap Sync to read SMS flow"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isAppLockEnabled || state.hasSmsPermission) EmeraldPrimary else TextSecondary
+                        color = if (isAppLockEnabled || state.hasSmsPermission || !state.isSmsInboxEnabled) EmeraldPrimary else TextSecondary
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -165,7 +166,7 @@ fun HomeScreen(
                     )
                     Paisa3DIconButton(
                         icon = Icons.Rounded.Sync,
-                        contentDescription = "Sync SMS",
+                        contentDescription = if (state.isSmsInboxEnabled) "Sync SMS" else "Import statement",
                         onClick = onSyncSms,
                         size = 40.dp,
                         depth = 3.dp,
@@ -296,7 +297,11 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Paisa3DButton(
-                    text = if (state.isScanningSms) "Scanning…" else "Sync SMS",
+                    text = when {
+                        state.isScanningSms -> "Working…"
+                        state.isSmsInboxEnabled -> "Sync SMS"
+                        else -> "Import CSV"
+                    },
                     onClick = onSyncSms,
                     icon = Icons.Rounded.Sms,
                     palette = Button3DPalette.Emerald,
@@ -306,7 +311,7 @@ fun HomeScreen(
                     modifier = Modifier.weight(1f)
                 )
                 Paisa3DButton(
-                    text = "Paste SMS",
+                    text = if (state.isSmsInboxEnabled) "Paste SMS" else "Share / Paste",
                     onClick = onOpenMessages,
                     icon = Icons.Rounded.Tune,
                     palette = Button3DPalette.Cyan,
@@ -324,8 +329,8 @@ fun HomeScreen(
             }
         }
 
-        // Permission callout if SMS permission isn't granted yet
-        if (!state.hasSmsPermission) {
+        // Permission callout only in fullSms flavor when READ_SMS isn't granted yet
+        if (state.isSmsInboxEnabled && !state.hasSmsPermission) {
             item {
                 ElevatedCard3D {
                     Row(

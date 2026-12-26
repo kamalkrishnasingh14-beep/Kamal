@@ -32,6 +32,22 @@ android {
         }
     }
 
+    flavorDimensions += "distribution"
+
+    productFlavors {
+        create("playSafe") {
+            dimension = "distribution"
+            isDefault = true
+            buildConfigField("Boolean", "SMS_INBOX_ENABLED", "false")
+        }
+        create("fullSms") {
+            dimension = "distribution"
+            applicationIdSuffix = ".sms"
+            versionNameSuffix = "-sms"
+            buildConfigField("Boolean", "SMS_INBOX_ENABLED", "true")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -43,6 +59,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     composeOptions {

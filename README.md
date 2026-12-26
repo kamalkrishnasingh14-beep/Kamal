@@ -25,13 +25,28 @@ PaisaFlow is an Android personal finance tracker built with **Kotlin** and **Jet
   - **Auto-Lock Timer**: Configurable lock when minimized (`Now`, `30s`, `1m`, `5m`).
   - **Screen & Balance Privacy**: `FLAG_SECURE` blocks screenshots, screen recording, and Recents previews; one-tap 3D eye button masks Home amounts as `₹•••••`.
 
+## Distribution Flavors
+
+- **`playSafe` (default, Google Play Protect–compatible):**
+  - Removes `READ_SMS`, `RECEIVE_SMS`, and `SmsBroadcastReceiver` completely via [src/playSafe/AndroidManifest.xml](app/src/playSafe/AndroidManifest.xml).
+  - Imports UPI & bank transactions via **CSV Statement Import** (`CsvStatementParser` + Android system file picker, zero storage permissions), **Share-to-PaisaFlow** (`ACTION_SEND` `text/plain` from Messages / GPay / PhonePe / Paytm), **Paste & Categorize SMS**, and manual entry.
+  - Recommended path for **zero-SMS live bank auto-sync on Google Play Store**: integrate an RBI-licensed **Account Aggregator (AA)** partner (e.g., Finvu / Anumati / Setu AA).
+- **`fullSms` (`com.paisaflow.app.sms`):**
+  - Keeps live `READ_SMS` + `RECEIVE_SMS` inbox scanning and `SmsBroadcastReceiver` for `adb` development installs or Play Store apps with an approved SMS Declaration.
+
+See [PRIVACY_POLICY.md](PRIVACY_POLICY.md) for the on-device privacy policy ready for Play Console.
+
 ## Privacy
 
-All SMS reading, parsing, categorization, and SQLite storage happen **100% locally on the device**. No network permissions or external servers are used.
+All parsing, categorization, PIN hashing, and SQLite storage happen **100% locally on the device**. No `INTERNET` permission or external servers are used.
 
 ## Build & Test
 
 ```bash
-gradle testDebugUnitTest assembleDebug
+# Play-Protect-safe flavor (default)
+./gradlew testPlaySafeDebugUnitTest assemblePlaySafeRelease
+
+# Full SMS inbox flavor
+./gradlew testFullSmsDebugUnitTest assembleFullSmsRelease
 ```
 (Or open the project directly in Android Studio with JDK 17+ and Android SDK 35.)

@@ -1,12 +1,14 @@
 package com.paisaflow.app.data.repository
 
 import android.content.Context
+import com.paisaflow.app.BuildConfig
 import com.paisaflow.app.data.db.PaisaFlowDatabaseHelper
 import com.paisaflow.app.data.model.FlowCategory
 import com.paisaflow.app.data.model.MerchantRule
 import com.paisaflow.app.data.model.MoneyTransaction
 import com.paisaflow.app.data.model.SmsScanSummary
 import com.paisaflow.app.data.model.TransactionSource
+import com.paisaflow.app.data.sms.CsvStatementParser
 import com.paisaflow.app.data.sms.SmsInboxReader
 import com.paisaflow.app.data.sms.SmsTransactionParser
 import com.paisaflow.app.data.sms.TransactionCategorizer
@@ -38,7 +40,10 @@ class PaisaFlowRepository(context: Context) {
         refreshFromDb()
     }
 
-    fun hasReadSmsPermission(): Boolean = smsReader.hasReadSmsPermission()
+    fun isSmsInboxEnabled(): Boolean = BuildConfig.SMS_INBOX_ENABLED
+
+    fun hasReadSmsPermission(): Boolean =
+        BuildConfig.SMS_INBOX_ENABLED && smsReader.hasReadSmsPermission()
 
     fun isAutoCaptureEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_CAPTURE, true)
 
@@ -91,6 +96,34 @@ class PaisaFlowRepository(context: Context) {
             newlyAdded = addedCount,
             duplicatesSkipped = duplicateCount,
             ignoredNonFinancial = ignoredCount,
+            scannedAtMillis = System.currentTimeMillis()
+        )
+        saveLastScanSummary(summary)
+        _lastScanSummary.value = summary
+        refreshFromDb()
+        summary
+    }
+
+    suspend fun importCsvStatement(csvContent: String): SmsScanSummary = withContext(Dispatchers.IO) {
+        val activeRules = db.getAllRules().associate { it.merchantKey to it.category }
+        val parsed = CsvStatementParser.parseCsv(csvContent, activeRules)
+        var addedCount = 0
+        var duplicateCount = 0
+
+        for (txn in parsed) {
+            if (db.insertTransactionIfNew(txn)) {
+                addedCount++
+            } else {
+                duplicateCount++
+            }
+        }
+
+        val summary = SmsScanSummary(
+            totalMessagesRead = csvContent.lineSequence().count { it.isNotBlank() },
+            transactionsParsed = parsed.size,
+            newlyAdded = addedCount,
+            duplicatesSkipped = duplicateCount,
+            ignoredNonFinancial = (csvContent.lineSequence().count { it.isNotBlank() } - parsed.size).coerceAtLeast(0),
             scannedAtMillis = System.currentTimeMillis()
         )
         saveLastScanSummary(summary)

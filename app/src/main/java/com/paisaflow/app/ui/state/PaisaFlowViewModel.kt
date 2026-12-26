@@ -24,6 +24,7 @@ data class PaisaFlowUiState(
     val selectedTab: String = PaisaFlowViewModel.TAB_HOME,
     val selectedYear: Int = Calendar.getInstance().get(Calendar.YEAR),
     val selectedMonth: Int = Calendar.getInstance().get(Calendar.MONTH),
+    val isSmsInboxEnabled: Boolean = false,
     val hasSmsPermission: Boolean = false,
     val isScanningSms: Boolean = false,
     val autoCaptureEnabled: Boolean = true,
@@ -54,6 +55,8 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
     private val _hasPermission = MutableStateFlow(repo.hasReadSmsPermission())
     private val _isScanning = MutableStateFlow(false)
     private val _statusMessage = MutableStateFlow<String?>(null)
+    private val _pendingSharedText = MutableStateFlow<String?>(null)
+    val pendingSharedText: StateFlow<String?> = _pendingSharedText
 
     private val _selectedCategoryFilter = MutableStateFlow<FlowCategory?>(null)
     val selectedCategoryFilter: StateFlow<FlowCategory?> = _selectedCategoryFilter
@@ -85,6 +88,7 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
             selectedTab = flags.tab,
             selectedYear = flags.year,
             selectedMonth = flags.month,
+            isSmsInboxEnabled = repo.isSmsInboxEnabled(),
             hasSmsPermission = flags.hasPermission,
             isScanningSms = flags.isScanning,
             autoCaptureEnabled = autoCapture,
@@ -99,6 +103,7 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = PaisaFlowUiState(
+            isSmsInboxEnabled = repo.isSmsInboxEnabled(),
             hasSmsPermission = repo.hasReadSmsPermission(),
             autoCaptureEnabled = repo.isAutoCaptureEnabled()
         )
@@ -155,6 +160,40 @@ class PaisaFlowViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             } catch (e: Exception) {
                 _statusMessage.value = "Could not scan SMS inbox: ${e.message ?: "Unknown error"}"
+            } finally {
+                _isScanning.value = false
+            }
+        }
+    }
+
+    fun handleSharedText(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isNotEmpty()) {
+            _pendingSharedText.value = cleaned
+            _selectedTab.value = TAB_MESSAGES
+        }
+    }
+
+    fun consumeSharedText() {
+        _pendingSharedText.value = null
+    }
+
+    fun importCsvContent(csvContent: String) {
+        if (_isScanning.value) return
+        viewModelScope.launch {
+            _isScanning.value = true
+            try {
+                val summary = repo.importCsvStatement(csvContent)
+                _statusMessage.value = when {
+                    summary.newlyAdded > 0 ->
+                        "Imported ${summary.newlyAdded} transactions (${summary.duplicatesSkipped} duplicates skipped)."
+                    summary.transactionsParsed > 0 ->
+                        "All ${summary.transactionsParsed} transactions in this CSV are already in PaisaFlow."
+                    else ->
+                        "No bank/UPI transaction rows found in this CSV file."
+                }
+            } catch (e: Exception) {
+                _statusMessage.value = "Could not read CSV statement: ${e.message ?: "Unknown error"}"
             } finally {
                 _isScanning.value = false
             }

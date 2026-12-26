@@ -1,6 +1,7 @@
 package com.paisaflow.app
 
 import android.Manifest
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -23,6 +24,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DonutLarge
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -40,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -66,16 +69,37 @@ import com.paisaflow.app.ui.theme.SurfaceCard
 import com.paisaflow.app.ui.theme.TextPrimary
 
 class MainActivity : FragmentActivity() {
+
+    private lateinit var viewModelRef: PaisaFlowViewModel
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        viewModelRef = ViewModelProvider(this)[PaisaFlowViewModel::class.java]
+        handleIncomingShareIntent(intent)
+
         val lockManager = (application as PaisaFlowApp).appLockManager
         setContent {
             PaisaFlowTheme {
                 PaisaFlowRoot(
                     activity = this,
-                    lockManager = lockManager
+                    lockManager = lockManager,
+                    vm = viewModelRef
                 )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!text.isNullOrBlank()) {
+                viewModelRef.handleSharedText(text)
             }
         }
     }
@@ -91,6 +115,7 @@ private fun PaisaFlowRoot(
     val state by vm.uiState.collectAsStateWithLifecycle()
     val security by lockManager.settings.collectAsStateWithLifecycle()
     val isLocked by lockManager.isLocked.collectAsStateWithLifecycle()
+    val sharedText by vm.pendingSharedText.collectAsStateWithLifecycle()
     val categoryFilter by vm.selectedCategoryFilter.collectAsStateWithLifecycle()
     val typeFilter by vm.selectedTypeFilter.collectAsStateWithLifecycle()
 
@@ -102,7 +127,6 @@ private fun PaisaFlowRoot(
 
     val biometricAvailable = remember { BiometricHelper.isBiometricAvailable(context) }
 
-    // Enforce or clear FLAG_SECURE for screenshot & Recents preview protection
     LaunchedEffect(security.screenshotProtectionEnabled) {
         if (security.screenshotProtectionEnabled) {
             activity.window.setFlags(
@@ -114,7 +138,6 @@ private fun PaisaFlowRoot(
         }
     }
 
-    // Track app background/foreground lifecycle for auto-lock & permission refresh
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -138,7 +161,6 @@ private fun PaisaFlowRoot(
         }
     }
 
-    // Automatically prompt biometric unlock when lock screen appears if enabled
     LaunchedEffect(isLocked, security.biometricEnabled, biometricAvailable) {
         if (isLocked && security.biometricEnabled && biometricAvailable && security.lockoutUntilMillis <= System.currentTimeMillis()) {
             launchBiometricUnlock()
@@ -155,8 +177,23 @@ private fun PaisaFlowRoot(
         }
     }
 
-    val triggerSmsSyncOrPermission = {
-        if (state.hasSmsPermission) {
+    // Zero-permission system file picker for CSV bank/UPI statement imports
+    val csvPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            }.getOrNull()?.let { content ->
+                vm.importCsvContent(content)
+            }
+        }
+    }
+
+    val triggerPrimaryImport = {
+        if (!state.isSmsInboxEnabled) {
+            csvPickerLauncher.launch(arrayOf("text/*", "text/csv", "text/comma-separated-values", "application/csv"))
+        } else if (state.hasSmsPermission) {
             vm.syncSmsInbox()
         } else {
             smsPermissionLauncher.launch(
@@ -171,16 +208,16 @@ private fun PaisaFlowRoot(
         vm.clearStatusMessage()
     }
 
-    val navItems = remember(state.hasSmsPermission) {
+    val navItems = remember(state.isSmsInboxEnabled, state.hasSmsPermission) {
         listOf(
             NavTabItem(PaisaFlowViewModel.TAB_HOME, "Flow", Icons.Rounded.Home),
             NavTabItem(PaisaFlowViewModel.TAB_TRANSACTIONS, "History", Icons.AutoMirrored.Rounded.ReceiptLong),
             NavTabItem(PaisaFlowViewModel.TAB_CATEGORIES, "Categories", Icons.Rounded.DonutLarge),
             NavTabItem(
                 PaisaFlowViewModel.TAB_MESSAGES,
-                "Messages",
-                Icons.Rounded.Sms,
-                badgeCount = if (state.hasSmsPermission) 0 else 1
+                if (state.isSmsInboxEnabled) "Messages" else "Import",
+                if (state.isSmsInboxEnabled) Icons.Rounded.Sms else Icons.Rounded.UploadFile,
+                badgeCount = if (state.isSmsInboxEnabled && !state.hasSmsPermission) 1 else 0
             )
         )
     }
@@ -192,7 +229,6 @@ private fun PaisaFlowRoot(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Main app content is only rendered when unlocked so sensitive data is never exposed behind overlay
         if (!isLocked && pinFlowMode == null) {
             AnimatedContent(
                 targetState = state.selectedTab,
@@ -207,7 +243,7 @@ private fun PaisaFlowRoot(
                         hideBalances = security.hideBalances,
                         onToggleHideBalances = { lockManager.setHideBalances(!security.hideBalances) },
                         onOpenProtection = { showSecuritySheet = true },
-                        onSyncSms = triggerSmsSyncOrPermission,
+                        onSyncSms = triggerPrimaryImport,
                         onOpenMessages = { vm.selectTab(PaisaFlowViewModel.TAB_MESSAGES) },
                         onAddManual = { showAddSheet = true },
                         onPrevMonth = { vm.shiftMonth(-1) },
@@ -235,12 +271,19 @@ private fun PaisaFlowRoot(
 
                     PaisaFlowViewModel.TAB_MESSAGES -> MessagesScreen(
                         state = state,
+                        sharedText = sharedText,
+                        onConsumeSharedText = vm::consumeSharedText,
                         onRequestPermission = {
                             smsPermissionLauncher.launch(
                                 arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
                             )
                         },
                         onScanInbox = vm::syncSmsInbox,
+                        onImportCsv = {
+                            csvPickerLauncher.launch(
+                                arrayOf("text/*", "text/csv", "text/comma-separated-values", "application/csv")
+                            )
+                        },
                         onToggleAutoCapture = vm::setAutoCapture,
                         onPreviewSms = vm::previewSms,
                         onSaveParsedSms = vm::saveParsedSms,
@@ -282,7 +325,6 @@ private fun PaisaFlowRoot(
             )
         }
 
-        // Full-screen 3D Lock Overlay (Unlock flow)
         if (isLocked) {
             PaisaFlowLockScreen(
                 mode = PinOverlayMode.UNLOCK,
